@@ -11,7 +11,7 @@ VS Code extension: database client for MySQL, MariaDB, PostgreSQL and MongoDB, w
 ## Install
 Download `db-connect-*.vsix` from the Releases page, then:
 
-    code --install-extension db-connect-0.3.1.vsix
+    code --install-extension db-connect-0.3.2.vsix
 
 ## Build from source
     npm install

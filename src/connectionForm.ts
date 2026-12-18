@@ -163,6 +163,10 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
   #status.ok { display: block; background: rgba(40,167,69,.15); border-left: 3px solid #2ea043; }
   #status.err { display: block; background: var(--vscode-inputValidation-errorBackground); border-left: 3px solid var(--vscode-errorForeground); }
   select { background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border); border-radius: 4px; padding: 7px 10px; }
+  .pw { position: relative; display: flex; }
+  .pw input { padding-right: 36px; }
+  .eye { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); background: none; border: none; color: var(--vscode-foreground); opacity: .7; cursor: pointer; padding: 4px 6px; font-size: 15px; line-height: 1; }
+  .eye:hover { opacity: 1; }
   .check { display: flex; align-items: center; gap: 6px; }
 </style></head>
 <body>
@@ -237,6 +241,17 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     type = b.dataset.type;
     if (!$('port').value || $('port').value === prevDefault) $('port').value = b.dataset.port;
   }));
+  ['password', 'sshPassword', 'sshPassphrase'].forEach((id) => {
+    const input = $(id);
+    const wrap = document.createElement('div');
+    wrap.className = 'pw';
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(input);
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'eye'; b.title = 'Show / hide'; b.textContent = '👁';
+    b.onclick = () => { const show = input.type === 'password'; input.type = show ? 'text' : 'password'; b.style.opacity = show ? 1 : ''; };
+    wrap.appendChild(b);
+  });
   let sshSecretChanged = false;
   ['sshPassword', 'sshPassphrase'].forEach((id) => $(id).addEventListener('input', () => sshSecretChanged = true));
   const syncSsh = () => {

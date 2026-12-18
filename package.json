@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: manage connections, browse schemas and run SQL (MySQL, MariaDB, PostgreSQL, MongoDB, SSH tunnel)",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "publisher": "local",
   "license": "MIT",
   "engines": {
@@ -214,5 +214,9 @@
     "@types/vscode": "^1.85.0",
     "typescript": "^5.6.0"
   },
-  "icon": "media/icon.png"
+  "icon": "media/icon.png",
+  "extensionKind": [
+    "ui",
+    "workspace"
+  ]
 }
