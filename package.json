@@ -202,5 +202,6 @@
     "@types/ssh2": "^1.15.6",
     "@types/vscode": "^1.85.0",
     "typescript": "^5.6.0"
-  }
+  },
+  "icon": "media/icon.png"
 }
