@@ -9,6 +9,13 @@ export interface Tunnel {
   close(): Promise<void>;
 }
 
+/** Asked with the SSH server's fingerprint; true means "this is the server I expect". */
+export type HostTrust = (host: string, port: number, fingerprint: string) => Promise<boolean>;
+let hostTrust: HostTrust | undefined;
+export function setHostTrust(f: HostTrust) {
+  hostTrust = f;
+}
+
 /** Opens an SSH connection and a local TCP server that forwards to cfg.host:cfg.port through it. */
 export async function openTunnel(cfg: ConnectionConfig): Promise<Tunnel> {
   const ssh = cfg.ssh;
@@ -18,7 +25,10 @@ export async function openTunnel(cfg: ConnectionConfig): Promise<Tunnel> {
 
   await new Promise<void>((resolve, reject) => {
     client.once('ready', resolve);
-    client.once('error', (e) => reject(new Error(`SSH: ${e.message}`)));
+    let refused = false;
+    client.once('error', (e) =>
+      reject(new Error(refused ? 'SSH: the server identity was not trusted, so the connection was stopped.' : `SSH: ${e.message}`)),
+    );
     let privateKey: Buffer | undefined;
     if (ssh.authMethod === 'key') {
       try {
@@ -34,6 +44,15 @@ export async function openTunnel(cfg: ConnectionConfig): Promise<Tunnel> {
       password: ssh.authMethod === 'password' ? ssh.password : undefined,
       privateKey,
       passphrase: ssh.authMethod === 'key' ? ssh.passphrase || undefined : undefined,
+      hostHash: 'sha256',
+      hostVerifier: ((hash: string, ok: (valid: boolean) => void) => {
+        const fp = 'SHA256:' + Buffer.from(hash, 'hex').toString('base64').replace(/=+$/, '');
+        const ask = hostTrust ? hostTrust(ssh.host, ssh.port || 22, fp) : Promise.resolve(false);
+        ask.then(
+          (v) => ((refused = !v), ok(v)),
+          () => ((refused = true), ok(false)),
+        );
+      }) as never,
       readyTimeout: (cfg.connectTimeout ?? 10) * 1000,
       keepaliveInterval: 15000,
     });

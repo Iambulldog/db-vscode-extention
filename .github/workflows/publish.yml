@@ -16,8 +16,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - run: npm ci
+          node-version: 22
+      - run: npm ci --ignore-scripts
       - run: npx tsc -p .
       - name: Publish with trusted publishing (OIDC)
-        run: npx --yes @vscode/vsce publish --oidc --allow-missing-repository --skip-duplicate
+        run: npx --yes @vscode/vsce@4.1.1 publish --oidc --allow-missing-repository --skip-duplicate

@@ -142,6 +142,25 @@ function readCall(src: string, pos: number): { name: string; args: string; end: 
   return { name: m[1], args: src.slice(start, i - 1), end: i };
 }
 
+/** Read a quoted string with the usual escapes (\\n, \\", \\uXXXX ...) starting at src[pos]. */
+function readQuoted(src: string, pos: number): { value: string; end: number } | null {
+  const q = src[pos];
+  if (q !== '"' && q !== "'") return null;
+  let out = '';
+  for (let i = pos + 1; i < src.length; i++) {
+    const c = src[i];
+    if (c === q) return { value: out, end: i + 1 };
+    if (c !== '\\') { out += c; continue; }
+    const n = src[++i];
+    if (n === undefined) return null;
+    const simple: Record<string, string> = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', '0': '\0' };
+    if (n === 'u' && /^[0-9a-fA-F]{4}/.test(src.slice(i + 1, i + 5))) { out += String.fromCharCode(parseInt(src.slice(i + 1, i + 5), 16)); i += 4; }
+    else if (n === 'x' && /^[0-9a-fA-F]{2}/.test(src.slice(i + 1, i + 3))) { out += String.fromCharCode(parseInt(src.slice(i + 1, i + 3), 16)); i += 2; }
+    else out += simple[n] ?? n;
+  }
+  return null;
+}
+
 export function parseMongoStatement(text: string): ParsedCall {
   const src = text.trim().replace(/;$/, '');
   if (src.startsWith('{')) {
@@ -151,10 +170,12 @@ export function parseMongoStatement(text: string): ParsedCall {
   if (!head) throw new Error('Expected db.<collection>.<method>(...) or a JSON command document');
   let pos = head[0].length;
   let collection: string;
-  const gc = /^getCollection\s*\(\s*(["'])(.*?)\1\s*\)/.exec(src.slice(pos));
-  if (gc) {
-    collection = gc[2];
-    pos += gc[0].length;
+  const gc = /^getCollection\s*\(\s*/.exec(src.slice(pos));
+  const quoted = gc ? readQuoted(src, pos + gc[0].length) : null;
+  const close = quoted ? /^\s*\)/.exec(src.slice(quoted.end)) : null;
+  if (gc && quoted && close) {
+    collection = quoted.value;
+    pos = quoted.end + close[0].length;
   } else {
     const m = /^([A-Za-z_$][\w$-]*)/.exec(src.slice(pos));
     if (!m) throw new Error('Missing collection name');

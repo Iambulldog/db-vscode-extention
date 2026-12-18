@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { actionLog } from './actionLog';
 import { ConnectionStore } from './connectionStore';
 import { DriverPool } from './drivers';
 import { ConnectionConfig, TYPE_LABELS } from './types';
@@ -106,7 +107,8 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
             this.versions.set(cfg.id, await driver.version());
             setTimeout(() => this.refresh(n), 0);
           }
-          const dbs = cfg.database ? [cfg.database] : await driver.databases();
+          // Oracle: the Database field is a service name, not a schema, so schemas are always listed
+          const dbs = cfg.database && cfg.type !== 'oracle' ? [cfg.database] : await driver.databases();
           return dbs.map((d) => ({
             kind: 'database',
             connectionId: cfg.id,
@@ -120,7 +122,7 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
             connectionId: cfg.id,
             database: n.database,
             table: t,
-            label: t,
+            label: driver.displayName(t),
           }));
         case 'table':
           return (await driver.columns(n.database!, n.table!)).map((c) => ({
@@ -131,11 +133,12 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
           }));
       }
     } catch (err) {
-      if (n.kind === 'connection') {
+      // 25P02: the line is fine, the user's own transaction failed and waits for ROLLBACK; closing would throw it away
+      if (n.kind === 'connection' && (err as { code?: string }).code !== '25P02') {
         this.connected.delete(cfg.id);
-        await this.pool.close(cfg.id);
+        await this.pool.close(cfg.id, true);
       }
-      return [{ kind: 'error', label: (err as Error).message }];
+      return [{ kind: 'error', label: actionLog.mask((err as Error).message) }];
     }
     return [];
   }

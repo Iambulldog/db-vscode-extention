@@ -24,6 +24,15 @@ export interface ConnectionConfig {
   socketPath?: string;
   connectTimeout?: number;
   ssl?: boolean;
+  /**
+   * true: accept a self-signed certificate (not checked). false: the certificate must be valid.
+   * undefined: saved by an older version, which never checked it (a warning is shown).
+   */
+  sslAllowSelfSigned?: boolean;
+  /** MongoDB: database that holds the user. Older connections used the Database field. */
+  authSource?: string;
+  /** set only while tunnelling: the real server name that the certificate must match */
+  tlsServerName?: string;
   ssh?: SshConfig;
   /** never persisted in globalState; lives in SecretStorage */
   password?: string;
@@ -33,8 +42,12 @@ export interface QueryResult {
   columns: string[];
   rows: Record<string, unknown>[];
   affectedRows?: number;
+  /** the database in use after the statement, when the statement may have changed it (USE) */
+  database?: string;
   durationMs: number;
   sql: string;
+  /** a warning the user should see although the statement ran (e.g. a procedure compiled with errors) */
+  notice?: string;
 }
 
 export interface ColumnInfo {
@@ -63,3 +76,12 @@ export const TYPE_LABELS: Record<DbType, string> = {
   oracle: 'Oracle',
   redis: 'Redis',
 };
+
+/** Returns why a host value is not acceptable, or undefined. Never repeats the value (it may hold a password). */
+export function hostProblem(host: string | undefined): string | undefined {
+  const h = host ?? '';
+  if (h.includes('://') || h.includes('@') || /\s/.test(h)) {
+    return 'Host must be a plain host name or IP address, not a connection string.';
+  }
+  return undefined;
+}

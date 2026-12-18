@@ -1,24 +1,45 @@
 import * as mysql from 'mysql2/promise';
-import { Client as PgClient } from 'pg';
+import { Client as PgClient, types as pgTypes } from 'pg';
 import { MongoClient } from 'mongodb';
 import { parseMongoStatement } from './mongoQuery';
 import { openTunnel, Tunnel } from './tunnel';
 import { MssqlDriver, OracleDriver, RedisDriver } from './moreDrivers';
-import { ColumnInfo, ConnectionConfig, QueryResult } from './types';
+import * as tls from 'tls';
+import * as net from 'net';
+import { BatchError, EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
+import { displayName, joinName, splitName } from './names';
+import { ColumnInfo, ConnectionConfig, QueryResult, hostProblem } from './types';
+
+export { BatchError, EditInfo, RowUpdate };
+
+/** Certificate checking for the connection: off only when the user accepted a self-signed one, or the connection is from an older version. */
+export const verifyCert = (c: ConnectionConfig) => c.sslAllowSelfSigned === false;
+const isLoopback = (h: string) => ['127.0.0.1', 'localhost', '::1'].includes(h);
 
 export interface Driver {
   connect(): Promise<void>;
-  close(): Promise<void>;
+  /** keepLost: the line failed and the driver is being replaced, so open work must still be reported to the user */
+  close(keepLost?: boolean): Promise<void>;
   version(): Promise<string>;
   databases(): Promise<string[]>;
   tables(database: string): Promise<string[]>;
   columns(database: string, table: string): Promise<ColumnInfo[]>;
-  query(sql: string, database?: string): Promise<QueryResult>;
+  /** opts.preview: the statement only reads a table for the table view, so do not wait long for locks. */
+  query(sql: string, database?: string, opts?: { preview?: boolean }): Promise<QueryResult>;
+  /** one identifier (column, schema, database) */
   quoteIdent(name: string): string;
+  /** a table as listed by tables(), with its schema, safe to put in a statement */
+  quoteTable(table: string, database?: string): string;
+  /** readable name of a table for labels and messages */
+  displayName(table: string): string;
   /** statement that previews the first rows of a table / collection */
-  previewQuery(table: string, limit: number): string;
-  /** key columns that identify one row, or null when the table cannot be edited safely */
-  editInfo(database: string, table: string): Promise<string[] | null>;
+  previewQuery(table: string, limit: number, database?: string): string;
+  /** true when updateRows saves everything or nothing */
+  readonly atomicBatch: boolean;
+  /** how rows of this table can be edited, or why they cannot */
+  editInfo(database: string, table: string): Promise<EditInfo>;
+  /** save a batch. Throws BatchError; for an atomic driver nothing was saved when it throws */
+  updateRows(database: string, table: string, items: RowUpdate[]): Promise<void>;
   /** update one row identified by `key`; returns the number of rows changed */
   updateRow(
     database: string,
@@ -32,20 +53,48 @@ class MysqlDriver implements Driver {
   private conn?: mysql.Connection;
   constructor(private readonly cfg: ConnectionConfig) {}
 
+  readonly atomicBatch = true;
   async connect() {
-    this.conn = await mysql.createConnection({
-      host: this.cfg.socketPath ? undefined : this.cfg.host,
+    try {
+      await this.open();
+    } catch (e) {
+      if (/public key retrieval/i.test((e as Error).message)) {
+        throw new Error('This server needs a secure connection to log in. Turn on SSL in the connection (and accept a self-signed certificate for a test server).');
+      }
+      throw e;
+    }
+  }
+  private async open() {
+    this.conn = await this.create();
+  }
+  /** a new connection; the main one and the separate one used for saving from the table are both made here */
+  private async create(): Promise<mysql.Connection> {
+    const verify = verifyCert(this.cfg);
+    const named = this.cfg.tlsServerName; // set when going through a tunnel: the certificate belongs to this name
+    // mysql2 skips the name check for an IP address (or checks "localhost"); a trailing dot makes it check the IP against the certificate
+    const ip = !named && !this.cfg.socketPath && !!this.cfg.ssl && verify && net.isIP(this.cfg.host) === 4;
+    const conn = await mysql.createConnection({
+      host: this.cfg.socketPath ? undefined : named || (ip ? this.cfg.host + '.' : this.cfg.host),
+      // the socket goes to the real address or local tunnel port while the certificate name is checked against the other name
+      ...((named || ip) && !this.cfg.socketPath ? { stream: () => net.connect({ host: this.cfg.host, port: this.cfg.port }) } : {}),
       port: this.cfg.port,
       socketPath: this.cfg.socketPath || undefined,
       user: this.cfg.username,
       password: this.cfg.password,
       database: this.cfg.database || undefined,
       connectTimeout: (this.cfg.connectTimeout ?? 10) * 1000,
-      ssl: this.cfg.ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: this.cfg.ssl ? ({ rejectUnauthorized: verify, verifyIdentity: verify } as never) : undefined,
       multipleStatements: false,
-      allowPublicKeyRetrieval: true,
+      // password exchange without TLS is only allowed to this computer
+      allowPublicKeyRetrieval: !this.cfg.ssl && (isLoopback(this.cfg.host) || !!this.cfg.tlsServerName),
+      // count rows that matched, so a same-value update is not mistaken for a missing row
+      flags: ['+FOUND_ROWS'],
       dateStrings: true,
-    });
+      supportBigNumbers: true,
+      bigNumberStrings: true,
+    } as never);
+    conn.on('error', () => undefined);
+    return conn;
   }
   private get c() {
     if (!this.conn) throw new Error('Not connected');
@@ -84,16 +133,21 @@ class MysqlDriver implements Driver {
     }));
   }
   async query(sql: string, database?: string): Promise<QueryResult> {
-    if (database) await this.c.query(`USE ${this.quoteIdent(database)}`);
+    const db = database ?? this.cfg.database;
+    // always choose the database again: the user's own USE in an earlier statement must not decide this one
+    if (db) await this.c.query(`USE ${this.quoteIdent(db)}`);
     const start = Date.now();
     const [result, fields] = await this.c.query(sql);
     const durationMs = Date.now() - start;
+    // a USE can be hidden in a version comment: ask the server where it ended up
+    const used = /\buse\b/i.test(sql) ? (await this.c.query<mysql.RowDataPacket[]>('SELECT DATABASE() AS d').catch(() => undefined))?.[0][0]?.d ?? undefined : undefined;
     if (Array.isArray(result)) {
       return {
         columns: (fields ?? []).map((f) => f.name),
         rows: result as Record<string, unknown>[],
         durationMs,
         sql,
+        database: used,
       };
     }
     return {
@@ -102,20 +156,55 @@ class MysqlDriver implements Driver {
       affectedRows: (result as mysql.ResultSetHeader).affectedRows,
       durationMs,
       sql,
+      database: used,
     };
   }
-  previewQuery(t: string, limit: number) {
-    return `SELECT * FROM ${this.quoteIdent(t)} LIMIT ${limit}`;
+  quoteTable(t: string, db?: string) {
+    return (db ? this.quoteIdent(db) + '.' : '') + this.quoteIdent(t);
   }
-  async editInfo(db: string, t: string) {
-    const keys = (await this.columns(db, t)).filter((c) => c.key === 'PRI').map((c) => c.name);
-    return keys.length ? keys : null;
+  displayName(t: string) {
+    return t;
   }
-  async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>) {
+  previewQuery(t: string, limit: number, db?: string) {
+    return `SELECT * FROM ${this.quoteTable(t, db)} LIMIT ${limit}`;
+  }
+  async editInfo(db: string, t: string): Promise<EditInfo> {
+    const cols = await this.columns(db, t);
+    const keys = cols.filter((c) => c.key === 'PRI');
+    if (!keys.length) return { reason: 'This table has no primary key, so a row cannot be identified safely.' };
+    const bad = keys.find((k) => /^(float|double|real)/i.test(k.type));
+    if (bad) return { reason: `Key column "${bad.name}" is a floating-point number, which cannot be matched exactly.` };
+    const [rows] = await this.c.query<mysql.RowDataPacket[]>(
+      'SELECT ENGINE AS e FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+      [db, t],
+    );
+    const engine = String(rows[0]?.e ?? '');
+    if (!/^(InnoDB|NDBCLUSTER|RocksDB)$/i.test(engine)) {
+      return { reason: `Table engine ${engine || 'unknown'} cannot undo a failed save, so editing is turned off.` };
+    }
+    return { keys: keys.map((k) => k.name) };
+  }
+  async updateRows(db: string, t: string, items: RowUpdate[]) {
+    // a separate connection: a transaction the user left open on the main one is not touched or committed
+    const w = await this.create();
+    try {
+      // row locks and table locks (LOCK TABLES, FLUSH, ALTER) have separate timers; set both
+      await w.query('SET SESSION innodb_lock_wait_timeout = 10, SESSION lock_wait_timeout = 10');
+      await transact(items, {
+        begin: async () => void (await w.query('START TRANSACTION')),
+        run: (i) => this.updateRow(db, t, i.key, i.changes, w),
+        commit: async () => void (await w.query('COMMIT')),
+        rollback: async () => void (await w.query('ROLLBACK')),
+      });
+    } finally {
+      await withDeadline(3000, w.end()).catch(() => w.destroy());
+    }
+  }
+  async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>, conn?: mysql.Connection) {
     const ks = Object.keys(key);
     const cs = Object.keys(changes);
-    const sql = `UPDATE ${this.quoteIdent(db)}.${this.quoteIdent(t)} SET ${cs.map((c) => this.quoteIdent(c) + ' = ?').join(', ')} WHERE ${ks.map((k) => this.quoteIdent(k) + ' = ?').join(' AND ')}`;
-    const [r] = await this.c.query(sql, [...cs.map((c) => changes[c]), ...ks.map((k) => key[k])]);
+    const sql = `UPDATE ${this.quoteTable(t, db)} SET ${cs.map((c) => this.quoteIdent(c) + ' = ?').join(', ')} WHERE ${ks.map((k) => this.quoteIdent(k) + ' = ?').join(' AND ')}`;
+    const [r] = await (conn ?? this.c).query(sql, [...cs.map((c) => changes[c]), ...ks.map((k) => key[k])]);
     return (r as mysql.ResultSetHeader).affectedRows;
   }
   quoteIdent(n: string) {
@@ -123,36 +212,79 @@ class MysqlDriver implements Driver {
   }
 }
 
-class PostgresDriver implements Driver {
-  private client?: PgClient;
-  private currentDb?: string;
-  constructor(private readonly cfg: ConnectionConfig) {}
+/** Per connection id: databases whose open transaction is gone and the user has not been told. Outlives the driver, which is replaced after a failed health check. */
+const lostWork = new Map<string, Set<string>>();
 
-  private async open(database?: string) {
-    await this.client?.end().catch(() => undefined);
-    this.client = new PgClient({
+class PostgresDriver implements Driver {
+  // one connection per database: a transaction the user left open in one database stays alive when another database is opened
+  private readonly clients = new Map<string, PgClient>();
+  /** databases whose connection dropped while a transaction was open and the user has not been told yet */
+  private readonly lost: Set<string>;
+  /** last transaction state of each open connection */
+  private readonly status = new WeakMap<PgClient, string>();
+  readonly atomicBatch = true;
+  constructor(private readonly cfg: ConnectionConfig) {
+    this.lost = lostWork.get(cfg.id) ?? new Set();
+    lostWork.set(cfg.id, this.lost);
+  }
+
+  private get home() {
+    return this.cfg.database || 'postgres';
+  }
+  private async make(database?: string): Promise<PgClient> {
+    const client = new PgClient({
       host: this.cfg.socketPath || this.cfg.host,
       port: this.cfg.port,
       user: this.cfg.username,
       password: this.cfg.password,
       database: database || this.cfg.database || 'postgres',
       connectionTimeoutMillis: (this.cfg.connectTimeout ?? 10) * 1000,
-      ssl: this.cfg.ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: this.cfg.ssl ? { rejectUnauthorized: verifyCert(this.cfg), servername: this.cfg.tlsServerName } : undefined,
+      // date, timestamp, timestamptz stay text: no day shift, no lost microseconds
+      types: { getTypeParser: ((oid: number, fmt: 'text') => [1082, 1114, 1184].includes(oid) ? (v: string) => v : pgTypes.getTypeParser(oid, fmt)) as never },
     });
-    await this.client.connect();
-    this.currentDb = database || this.cfg.database || 'postgres';
+    const name = database || this.home;
+    // the server tells after every statement whether a transaction is open: I = none, T = open, E = open and failed
+    (client as unknown as { connection: { on(e: string, f: (m: { status: string }) => void): void } }).connection.on('readyForQuery', (m) => {
+      this.status.set(client, m.status);
+    });
+    const forget = () => {
+      if (this.clients.get(name) !== client) return; // closed on purpose, or already replaced
+      this.clients.delete(name);
+      // the server dropped the connection: an open transaction is gone, and the user must be told before anything else runs
+      if ((this.status.get(client) ?? 'I') !== 'I') this.lost.add(name);
+    };
+    client.on('error', forget); // the next call opens a new one
+    client.on('end', forget);
+    await client.connect();
+    return client;
   }
-  connect() {
-    return this.open();
+  async connect() {
+    await this.use();
   }
-  private async use(db?: string) {
-    if (db && db !== this.currentDb) await this.open(db);
-    if (!this.client) throw new Error('Not connected');
-    return this.client;
+  private async use(db?: string, warn = false) {
+    const name = db || this.home;
+    if (warn && this.lost.delete(name)) {
+      // said once; the next call connects again
+      const e = new Error(
+        `The connection to ${name === this.home && !db ? 'the database' : `database "${name}"`} was lost while a transaction was open. The work that was not committed is gone, and this statement was not run. Run it again to reconnect and start over.`,
+      ) as Error & { code?: string };
+      e.code = 'DBC_TX_LOST';
+      throw e;
+    }
+    const have = this.clients.get(name);
+    if (have) return have;
+    const c = await this.make(name);
+    this.clients.set(name, c);
+    return c;
   }
-  async close() {
-    await this.client?.end().catch(() => undefined);
-    this.client = undefined;
+  async close(keepLost = false) {
+    const all = [...this.clients.values()];
+    if (keepLost) {
+      for (const [name, c] of this.clients) if ((this.status.get(c) ?? 'I') !== 'I') this.lost.add(name);
+    } else this.lost.clear();
+    this.clients.clear();
+    await Promise.all(all.map((c) => c.end().catch(() => undefined)));
   }
   async version() {
     const c = await this.use();
@@ -174,19 +306,18 @@ class PostgresDriver implements Driver {
        ORDER BY table_schema, table_name`,
     );
     return r.rows.map((x) =>
-      x.table_schema === 'public' ? String(x.table_name) : `${x.table_schema}.${x.table_name}`,
+      x.table_schema === 'public' ? joinName(String(x.table_name)) : joinName(String(x.table_schema), String(x.table_name)),
     );
   }
   async columns(db: string, table: string) {
     const c = await this.use(db);
-    const [schema, name] = table.includes('.') ? table.split('.', 2) : ['public', table];
+    const [schema, name] = this.parts(table);
     const r = await c.query(
       `SELECT c.column_name, c.data_type, c.is_nullable,
-         (SELECT 'PRI' FROM information_schema.key_column_usage k
-            JOIN information_schema.table_constraints tc
-              ON tc.constraint_name = k.constraint_name AND tc.table_schema = k.table_schema
-           WHERE tc.constraint_type = 'PRIMARY KEY' AND k.table_schema = c.table_schema
-             AND k.table_name = c.table_name AND k.column_name = c.column_name LIMIT 1) AS k
+         (SELECT 'PRI' FROM pg_index i
+            JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+           WHERE i.indisprimary AND a.attname = c.column_name
+             AND i.indrelid = format('%I.%I', c.table_schema, c.table_name)::regclass) AS k
        FROM information_schema.columns c
        WHERE c.table_schema = $1 AND c.table_name = $2 ORDER BY c.ordinal_position`,
       [schema, name],
@@ -199,7 +330,8 @@ class PostgresDriver implements Driver {
     }));
   }
   async query(sql: string, database?: string): Promise<QueryResult> {
-    const c = await this.use(database);
+    // the database is named every time, so the answer never depends on an earlier call
+    const c = await this.use(database || this.cfg.database || 'postgres', true);
     const start = Date.now();
     const r = await c.query(sql);
     const last = Array.isArray(r) ? r[r.length - 1] : r;
@@ -211,43 +343,87 @@ class PostgresDriver implements Driver {
       sql,
     };
   }
+  /** [schema, table]; a table listed without a schema lives in public */
+  private parts(t: string): [string, string] {
+    const p = splitName(t);
+    return p.length > 1 ? [p[0], p[1]] : ['public', p[0]];
+  }
+  quoteTable(t: string) {
+    return this.parts(t).map((x) => this.quoteIdent(x)).join('.');
+  }
+  displayName(t: string) {
+    return displayName(t);
+  }
   previewQuery(t: string, limit: number) {
-    return `SELECT * FROM ${this.quoteIdent(t)} LIMIT ${limit}`;
+    return `SELECT * FROM ${this.quoteTable(t)} LIMIT ${limit}`;
   }
-  async editInfo(db: string, t: string) {
-    const keys = (await this.columns(db, t)).filter((c) => c.key === 'PRI').map((c) => c.name);
-    return keys.length ? keys : null;
+  async editInfo(db: string, t: string): Promise<EditInfo> {
+    const keys = (await this.columns(db, t)).filter((c) => c.key === 'PRI');
+    if (!keys.length) return { reason: 'This table has no primary key, so a row cannot be identified safely.' };
+    const bad = keys.find((k) => /^(real|double precision)$/i.test(k.type));
+    if (bad) return { reason: `Key column "${bad.name}" is a floating-point number, which cannot be matched exactly.` };
+    return { keys: keys.map((k) => k.name) };
   }
-  async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>) {
-    const c = await this.use(db);
+  async updateRows(db: string, t: string, items: RowUpdate[]) {
+    // a separate connection: a transaction the user left open on the main one is not touched or committed
+    const w = await this.make(db);
+    try {
+      await transact(items, {
+        begin: async () => {
+          await w.query('BEGIN');
+          await w.query("SET LOCAL lock_timeout = '10s'");
+        },
+        run: (i) => this.updateRow(db, t, i.key, i.changes, w),
+        commit: async () => void (await w.query('COMMIT')),
+        rollback: async () => void (await w.query('ROLLBACK')),
+      });
+    } finally {
+      await w.end().catch(() => undefined);
+    }
+  }
+  async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>, client?: PgClient) {
+    const c = client ?? (await this.use(db));
     const ks = Object.keys(key);
     const cs = Object.keys(changes);
-    const q = (n: string) => '"' + n.replace(/"/g, '""') + '"';
-    const sql = `UPDATE ${this.quoteIdent(t)} SET ${cs.map((x, i) => `${q(x)} = $${i + 1}`).join(', ')} WHERE ${ks.map((x, i) => `${q(x)} = $${cs.length + i + 1}`).join(' AND ')}`;
+    const sql = `UPDATE ${this.quoteTable(t)} SET ${cs.map((x, i) => `${this.quoteIdent(x)} = $${i + 1}`).join(', ')} WHERE ${ks.map((x, i) => `${this.quoteIdent(x)} = $${cs.length + i + 1}`).join(' AND ')}`;
     const r = await c.query(sql, [...cs.map((x) => changes[x]), ...ks.map((x) => key[x])]);
     return r.rowCount ?? 0;
   }
   quoteIdent(n: string) {
-    return n
-      .split('.')
-      .map((p) => '"' + p.replace(/"/g, '""') + '"')
-      .join('.');
+    return '"' + n.replace(/"/g, '""') + '"';
   }
 }
 
 class MongoDriver implements Driver {
   private client?: MongoClient;
+  readonly atomicBatch = false;
   constructor(private readonly cfg: ConnectionConfig) {}
 
   async connect() {
+    const legacy = !this.cfg.authSource && !!this.cfg.database && this.cfg.database !== 'admin';
+    try {
+      await this.attempt(this.cfg.authSource || this.cfg.database || 'admin');
+    } catch (e) {
+      // an older connection used the Database field as the login database; try 'admin' once if that login fails
+      if (!legacy || !(/auth/i.test((e as Error).message) || (e as { code?: number }).code === 18)) throw e;
+      await this.client?.close().catch(() => undefined);
+      this.client = undefined;
+      await this.attempt('admin');
+    }
+  }
+  private async attempt(authSource: string) {
     const c = this.cfg;
     const timeout = (c.connectTimeout ?? 10) * 1000;
     const auth = c.username ? { username: c.username, password: c.password ?? '' } : undefined;
     this.client = new MongoClient(`mongodb://${encodeURIComponent(c.host)}:${c.port}`, {
       auth,
-      authSource: c.database || 'admin',
+      // connections saved before the Auth database field existed used the Database field
+      authSource,
       tls: c.ssl || undefined,
-      tlsAllowInvalidCertificates: c.ssl || undefined,
+      tlsAllowInvalidCertificates: c.ssl && !verifyCert(c) ? true : undefined,
+      ...(c.ssl && c.tlsServerName
+        ? { checkServerIdentity: (_h: string, cert: tls.PeerCertificate) => tls.checkServerIdentity(c.tlsServerName!, cert) }
+        : {}),
       directConnection: true,
       serverSelectionTimeoutMS: timeout,
       connectTimeoutMS: timeout,
@@ -368,15 +544,44 @@ class MongoDriver implements Driver {
         throw new Error(`Unsupported method: ${stmt.method}`);
     }
   }
+  quoteTable(t: string) {
+    return t;
+  }
+  displayName(t: string) {
+    return t;
+  }
   previewQuery(t: string, limit: number) {
     return `db.getCollection(${JSON.stringify(t)}).find({}).limit(${limit})`;
   }
-  async editInfo() {
-    return ['_id'];
+  async editInfo(): Promise<EditInfo> {
+    return { keys: ['_id'] };
+  }
+  async updateRows(db: string, t: string, items: RowUpdate[]) {
+    await sequential(items, (i) => this.updateRow(db, t, i.key, i.changes));
   }
   async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>) {
-    const r = await this.c.db(db).collection(t).updateOne({ _id: key._id as never }, { $set: changes });
+    // $setField treats names literally, so "a.b" and "$x" do not hit another field
+    const input = Object.entries(changes).reduce<unknown>(
+      (doc, [field, value]) => ({ $setField: { field: { $literal: field }, input: doc, value: this.typed(field, value) } }), '$$ROOT');
+    const r = await this.c.db(db).collection(t).updateOne({ _id: key._id as never }, [{ $replaceWith: input as never }]);
     return r.matchedCount;
+  }
+  /** a whole number keeps the number type (int, long, double, decimal) the field has now */
+  private typed(field: string, value: unknown): unknown {
+    if (typeof value !== 'number' || !Number.isInteger(value)) return { $literal: value };
+    const cur = { $type: { $getField: { field: { $literal: field }, input: '$$ROOT' } } };
+    const lit = { $literal: value };
+    return {
+      $switch: {
+        branches: [
+          { case: { $eq: [cur, 'long'] }, then: { $toLong: lit } },
+          { case: { $eq: [cur, 'double'] }, then: { $toDouble: lit } },
+          { case: { $eq: [cur, 'decimal'] }, then: { $toDecimal: lit } },
+          { case: { $eq: [cur, 'int'] }, then: { $cond: [{ $and: [{ $gte: [lit, -2147483648] }, { $lte: [lit, 2147483647] }] }, { $toInt: lit }, { $toLong: lit }] } },
+        ],
+        default: lit,
+      },
+    };
   }
   quoteIdent(n: string) {
     return n;
@@ -403,16 +608,17 @@ class TunneledDriver implements Driver {
         host: '127.0.0.1',
         port: this.tunnel.port,
         socketPath: undefined,
+        tlsServerName: this.cfg.host,
         ssh: undefined,
       });
       await this.inner.connect();
     } catch (e) {
-      await this.close();
+      await this.close(true);
       throw e;
     }
   }
-  async close() {
-    await this.inner?.close().catch(() => undefined);
+  async close(keepLost = false) {
+    await this.inner?.close(keepLost).catch(() => undefined);
     this.inner = undefined;
     await this.tunnel?.close().catch(() => undefined);
     this.tunnel = undefined;
@@ -421,10 +627,14 @@ class TunneledDriver implements Driver {
   databases() { return this.d.databases(); }
   tables(db: string) { return this.d.tables(db); }
   columns(db: string, t: string) { return this.d.columns(db, t); }
-  query(sql: string, db?: string) { return this.d.query(sql, db); }
+  query(sql: string, db?: string, opts?: { preview?: boolean }) { return this.d.query(sql, db, opts); }
   quoteIdent(n: string) { return this.plain.quoteIdent(n); }
-  previewQuery(t: string, l: number) { return this.plain.previewQuery(t, l); }
+  quoteTable(t: string, db?: string) { return this.plain.quoteTable(t, db); }
+  displayName(t: string) { return this.plain.displayName(t); }
+  previewQuery(t: string, l: number, db?: string) { return this.plain.previewQuery(t, l, db); }
+  get atomicBatch() { return this.plain.atomicBatch; }
   editInfo(db: string, t: string) { return this.d.editInfo(db, t); }
+  updateRows(db: string, t: string, items: RowUpdate[]) { return this.d.updateRows(db, t, items); }
   updateRow(db: string, t: string, k: Record<string, unknown>, c: Record<string, unknown>) { return this.d.updateRow(db, t, k, c); }
 }
 
@@ -445,20 +655,60 @@ function createPlainDriver(cfg: ConnectionConfig): Driver {
   }
 }
 
+/** One connection holds one current database, so calls must not overlap. */
+function serialize(d: Driver): Driver {
+  let tail: Promise<unknown> = Promise.resolve();
+  const queued = new Set(['version', 'databases', 'tables', 'columns', 'query', 'editInfo', 'updateRow', 'updateRows']);
+  return new Proxy(d, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop, target);
+      if (typeof v !== 'function') return v;
+      if (!queued.has(String(prop))) return v.bind(target);
+      return (...args: unknown[]) => {
+        const run = tail.then(() => v.apply(target, args));
+        tail = run.catch(() => undefined);
+        return run;
+      };
+    },
+  });
+}
+
 export function createDriver(cfg: ConnectionConfig): Driver {
-  return cfg.ssh?.enabled ? new TunneledDriver(cfg) : createPlainDriver(cfg);
+  const bad = hostProblem(cfg.host) || (cfg.ssh?.enabled ? hostProblem(cfg.ssh.host) : undefined);
+  if (bad) throw new Error(bad);
+  return serialize(cfg.ssh?.enabled ? new TunneledDriver(cfg) : createPlainDriver(cfg));
+}
+
+/** Add a plain hint to a certificate error, so the user knows which setting to change. */
+export function tlsHint(cfg: ConnectionConfig, e: unknown): Error {
+  const err = e instanceof Error ? e : new Error(String(e));
+  if (!cfg.ssl) return err;
+  if (cfg.sslAllowSelfSigned === false && /self[- ]signed|unable to (verify|get local issuer)|certificate (has expired|verify failed)|unknown ca|UNABLE_TO_VERIFY|DEPTH_ZERO/i.test(err.message)) {
+    err.message += '\n\nHint: the server certificate is not trusted. For a test server, edit the connection and tick "Accept a self-signed certificate".';
+  } else if (/altnames|hostname\/ip does not match|Hostname\/IP|does not match certificate|ERR_TLS_CERT_ALTNAME/i.test(err.message)) {
+    err.message += '\n\nHint: the certificate was made for a different name. Connect with the name written in the certificate instead of the address you used.';
+  }
+  return err;
 }
 
 /** Keeps one open driver per connection id. */
 export class DriverPool {
   private drivers = new Map<string, Promise<Driver>>();
 
-  get(cfg: ConnectionConfig): Promise<Driver> {
+  async get(cfg: ConnectionConfig): Promise<Driver> {
+    const old = this.drivers.get(cfg.id);
+    // a connection the server closed must be replaced, not reused
+    // 25P02: the connection is fine, the user's transaction has failed and waits for ROLLBACK. Replacing it would run the next statement outside the transaction
+    if (old && !(await old.then((d) => d.version()).then(() => true, (e) => (e as { code?: string }).code === '25P02')) && this.drivers.get(cfg.id) === old) await this.close(cfg.id, true);
     let p = this.drivers.get(cfg.id);
     if (!p) {
       p = (async () => {
         const d = createDriver(cfg);
-        await d.connect();
+        try {
+          await d.connect();
+        } catch (e) {
+          throw tlsHint(cfg, e);
+        }
         return d;
       })();
       p.catch(() => this.drivers.delete(cfg.id));
@@ -467,10 +717,10 @@ export class DriverPool {
     return p;
   }
 
-  async close(id: string) {
+  async close(id: string, keepLost = false) {
     const p = this.drivers.get(id);
     this.drivers.delete(id);
-    if (p) await (await p.catch(() => undefined))?.close();
+    if (p) await (await p.catch(() => undefined))?.close(keepLost);
   }
 
   has(id: string) {
@@ -487,7 +737,9 @@ export async function testConnection(cfg: ConnectionConfig): Promise<string> {
   try {
     await d.connect();
     return await d.version();
+  } catch (e) {
+    throw tlsHint(cfg, e);
   } finally {
-    await d.close();
+    await d.close(true); // only a test: what another connection still has to report stays
   }
 }

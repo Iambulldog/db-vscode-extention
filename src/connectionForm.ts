@@ -2,7 +2,8 @@ import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { ConnectionStore } from './connectionStore';
 import { testConnection } from './drivers';
-import { ConnectionConfig, DEFAULT_PORTS, DbType, TYPE_LABELS } from './types';
+import { maskSecrets } from './mask';
+import { ConnectionConfig, DEFAULT_PORTS, DbType, TYPE_LABELS, hostProblem } from './types';
 
 const panels = new Map<string, vscode.WebviewPanel>();
 
@@ -35,6 +36,8 @@ export function openConnectionForm(
     host: '127.0.0.1',
     port: 3306,
     username: 'root',
+    ssl: true, // encrypted and certificate-checked unless you choose otherwise
+    sslAllowSelfSigned: false,
   };
   panel.webview.html = html(nonce, panel.webview.cspSource, initial, !!existing);
 
@@ -64,6 +67,8 @@ export function openConnectionForm(
       socketPath: data.socketPath.trim() || undefined,
       connectTimeout: Number(data.connectTimeout) || 10,
       ssl: data.ssl,
+      sslAllowSelfSigned: !!data.sslSelfSigned,
+      authSource: data.type === 'mongodb' ? data.authSource.trim() || 'admin' : undefined,
       ssh: data.sshEnabled
         ? {
             enabled: true,
@@ -81,12 +86,15 @@ export function openConnectionForm(
 
   panel.webview.onDidReceiveMessage(async (msg: { cmd: string; data: FormData }) => {
     const cfg = await toConfig(msg.data);
+    const bad = hostProblem(cfg.host) || (cfg.ssh?.enabled ? hostProblem(cfg.ssh.host) : undefined);
+    if (bad) return void panel.webview.postMessage({ cmd: 'status', ok: false, text: bad });
+    const secrets = [cfg.password, cfg.ssh?.password, cfg.ssh?.passphrase];
     if (msg.cmd === 'test') {
       try {
         const v = await testConnection(cfg);
         panel.webview.postMessage({ cmd: 'status', ok: true, text: `Connected · server version ${v}` });
       } catch (e) {
-        panel.webview.postMessage({ cmd: 'status', ok: false, text: (e as Error).message });
+        panel.webview.postMessage({ cmd: 'status', ok: false, text: maskSecrets((e as Error).message, secrets) });
       }
     } else if (msg.cmd === 'save') {
       await store.save(cfg);
@@ -110,6 +118,8 @@ interface FormData {
   socketPath: string;
   connectTimeout: string;
   ssl: boolean;
+  sslSelfSigned: boolean;
+  authSource: string;
   sshEnabled: boolean;
   sshHost: string;
   sshPort: string;
@@ -197,7 +207,14 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
   </div>
   <div class="row">
     <label for="socketPath">Socket Path</label><input type="text" id="socketPath" value="${esc(c.socketPath)}" placeholder="e.g. /var/run/mysqld/mysqld.sock">
-    <label>SSL</label><span class="check"><input type="checkbox" id="ssl" ${c.ssl ? 'checked' : ''}><label for="ssl">Use SSL</label></span>
+    <label>SSL</label><span class="check"><input type="checkbox" id="ssl" ${c.ssl ? 'checked' : ''}><label for="ssl">Use SSL (recommended)</label></span>
+  </div>
+  <div class="row" id="authRow" style="display:none">
+    <label for="authSource">Auth database</label><input type="text" id="authSource" value="${esc(c.authSource ?? (c.type === 'mongodb' ? c.database || 'admin' : ''))}" placeholder="admin">
+  </div>
+  <div class="row" id="tlsRow">
+    <label></label><span class="check"><input type="checkbox" id="sslSelfSigned" ${c.sslAllowSelfSigned ?? !!c.ssl ? 'checked' : ''}><label for="sslSelfSigned">Accept a self-signed certificate (the server is not verified)</label></span>
+    <label></label><span id="tlsNote" style="opacity:.7;font-size:12px">${c.ssl && c.sslAllowSelfSigned === undefined ? '⚠ Saved before certificate checking existed: the certificate is not checked.' : 'Turn SSL off for a server without TLS, such as a local test container.'}</span>
   </div>
 
   <div class="section">
@@ -242,7 +259,10 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     if (!$('port').value || $('port').value === prevDefault) $('port').value = b.dataset.port;
     const hints = { oracle: 'Service name, e.g. XEPDB1 (required)', redis: 'Database index, e.g. 0', sqlserver: 'All databases' };
     $('database').placeholder = hints[type] || 'All databases';
+    syncType();
   }));
+  const syncType = () => { $('authRow').style.display = type === 'mongodb' ? 'grid' : 'none'; $('tlsRow').style.display = $('ssl').checked ? 'grid' : 'none'; };
+  $('ssl').onchange = syncType;
   ['password', 'sshPassword', 'sshPassphrase'].forEach((id) => {
     const input = $(id);
     const wrap = document.createElement('div');
@@ -262,7 +282,7 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     $('sshPwRow').style.display = key ? 'none' : 'grid';
     $('sshKeyRow').style.display = key ? 'grid' : 'none';
   };
-  $('sshEnabled').onchange = syncSsh; $('sshAuth').onchange = syncSsh; syncSsh();
+  $('sshEnabled').onchange = syncSsh; $('sshAuth').onchange = syncSsh; syncSsh(); syncType();
   $('dec').onclick = () => $('port').value = Math.max(1, Number($('port').value) - 1);
   $('inc').onclick = () => $('port').value = Number($('port').value) + 1;
   const data = () => ({
@@ -270,7 +290,7 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     host: $('host').value, port: $('port').value, username: $('username').value,
     password: $('password').value, passwordChanged,
     database: $('database').value, socketPath: $('socketPath').value,
-    connectTimeout: $('connectTimeout').value, ssl: $('ssl').checked,
+    connectTimeout: $('connectTimeout').value, ssl: $('ssl').checked, sslSelfSigned: $('sslSelfSigned').checked, authSource: $('authSource').value,
     sshEnabled: $('sshEnabled').checked, sshHost: $('sshHost').value, sshPort: $('sshPort').value,
     sshUsername: $('sshUsername').value, sshAuth: $('sshAuth').value, sshPassword: $('sshPassword').value,
     sshPassphrase: $('sshPassphrase').value, sshKeyPath: $('sshKeyPath').value, sshSecretChanged,

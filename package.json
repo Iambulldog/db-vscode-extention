@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: browse, query and edit MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with SSH tunnel and an Action Output log",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "publisher": "iambulldog",
   "license": "MIT",
   "engines": {
@@ -84,6 +84,20 @@
         "icon": "$(table)"
       },
       {
+        "command": "dbConnect.tableInfo",
+        "title": "Table Inspector",
+        "icon": "$(info)"
+      },
+      {
+        "command": "dbConnect.alterTable",
+        "title": "Alter Table (script)",
+        "icon": "$(wrench)"
+      },
+      {
+        "command": "dbConnect.copyName",
+        "title": "Copy Name"
+      },
+      {
         "command": "dbConnect.runQuery",
         "title": "DB Connect: Run Query",
         "icon": "$(play)"
@@ -95,6 +109,10 @@
       {
         "command": "dbConnect.checkForUpdates",
         "title": "DB Connect: Check for Updates"
+      },
+      {
+        "command": "dbConnect.forgetSshHost",
+        "title": "DB Connect: Forget a Trusted SSH Server"
       },
       {
         "command": "dbConnect.clearActionOutput",
@@ -170,9 +188,24 @@
           "group": "inline@4"
         },
         {
-          "command": "dbConnect.openTable",
+          "command": "dbConnect.tableInfo",
           "when": "viewItem == table",
           "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.alterTable",
+          "when": "viewItem == table",
+          "group": "inline@2"
+        },
+        {
+          "command": "dbConnect.openTable",
+          "when": "viewItem == table",
+          "group": "inline@3"
+        },
+        {
+          "command": "dbConnect.copyName",
+          "when": "viewItem == table",
+          "group": "2_copy"
         },
         {
           "command": "dbConnect.editConnection",
@@ -205,17 +238,20 @@
           "command": "dbConnect.deleteConnection",
           "when": "false"
         },
-        {
-          "command": "dbConnect.openTable",
-          "when": "false"
-        }
+        { "command": "dbConnect.openTable", "when": "false" },
+        { "command": "dbConnect.tableInfo", "when": "false" },
+        { "command": "dbConnect.alterTable", "when": "false" },
+        { "command": "dbConnect.copyName", "when": "false" }
       ]
     },
     "configuration": {
       "title": "DB Connect",
       "properties": {
         "dbConnect.pageSize": {
-          "type": "number",
+          "type": "integer",
+          "scope": "application",
+          "minimum": 1,
+          "maximum": 1000,
           "default": 100,
           "description": "Rows loaded when opening a table"
         },

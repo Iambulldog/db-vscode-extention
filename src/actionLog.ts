@@ -1,4 +1,6 @@
+import * as crypto from 'crypto';
 import * as vscode from 'vscode';
+import { maskSecrets } from './mask';
 
 export interface LogEntry {
   time: string;
@@ -14,14 +16,24 @@ class ActionLog implements vscode.WebviewViewProvider {
   private entries: LogEntry[] = [];
   private view?: vscode.WebviewView;
   private revealed = false;
+  private secrets = new Set<string>();
+
+  /** Passwords of connections in use; they are hidden wherever they appear in the log. */
+  addSecrets(...values: (string | undefined)[]) {
+    for (const v of values) if (v && v.length >= 3) this.secrets.add(v);
+  }
+
+  mask(text: string) {
+    return maskSecrets(text, [...this.secrets]);
+  }
 
   log(action: string, response: string, ms: number, ok = true) {
     const t = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
     this.entries.push({
-      time: `${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`,
-      action: action.slice(0, 2000),
-      response: response.slice(0, 4000),
+      time: `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`,
+      action: this.mask(action).slice(0, 2000),
+      response: this.mask(response).slice(0, 4000),
       ms,
       ok,
     });
@@ -49,7 +61,7 @@ class ActionLog implements vscode.WebviewViewProvider {
   resolveWebviewView(view: vscode.WebviewView) {
     this.view = view;
     view.webview.options = { enableScripts: true };
-    view.webview.html = html();
+    view.webview.html = html(crypto.randomBytes(16).toString('hex'));
     view.webview.onDidReceiveMessage((m) => {
       if (m?.type === 'ready') this.push();
       if (m?.type === 'clear') this.clear();
@@ -60,9 +72,9 @@ class ActionLog implements vscode.WebviewViewProvider {
 
 export const actionLog = new ActionLog();
 
-function html() {
+function html(nonce: string) {
   return `<!DOCTYPE html><html><head><meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <style>
   body { margin: 0; padding: 0; font-family: var(--vscode-font-family); font-size: 12px; color: var(--vscode-foreground); }
   table { width: 100%; border-collapse: collapse; table-layout: fixed; }
@@ -71,7 +83,7 @@ function html() {
   td.c { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
   tr.open td.c { white-space: pre-wrap; word-break: break-all; }
   tr.err td.resp { color: var(--vscode-errorForeground); }
-  .time { width: 72px; } .dur { width: 120px; } .act { width: 38%; }
+  .time { width: 150px; } .dur { width: 120px; } .act { width: 38%; }
   .tools { display: flex; gap: 8px; padding: 3px 8px; align-items: center; border-bottom: 1px solid var(--vscode-panel-border); }
   button { background: none; border: 1px solid var(--vscode-panel-border); color: var(--vscode-foreground); border-radius: 3px; cursor: pointer; padding: 1px 8px; }
   button:hover { background: var(--vscode-toolbar-hoverBackground); }
@@ -80,7 +92,7 @@ function html() {
 <div class="tools"><button id="toggle" title="Expand or collapse every row">Expand all</button><button id="clear">Clear</button><span id="count" style="opacity:.6"></span></div>
 <table><thead><tr><th class="time">Time</th><th class="act">Action</th><th>Response</th><th class="dur">Duration</th></tr></thead><tbody id="rows"></tbody></table>
 <div class="empty" id="empty">No actions yet. Connect, run a query or edit a cell.</div>
-<script>
+<script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const rows = document.getElementById('rows');
   let allOpen = false;
@@ -88,6 +100,7 @@ function html() {
   window.addEventListener('message', (e) => {
     if (e.data.type !== 'set') return;
     const list = e.data.entries;
+    if (!list.length) { allOpen = false; document.getElementById('toggle').textContent = 'Expand all'; }
     document.getElementById('empty').style.display = list.length ? 'none' : 'block';
     document.getElementById('count').textContent = list.length ? list.length + ' action(s)' : '';
     const open = new Set([...rows.children].filter((r) => r.classList.contains('open')).map((r) => r.dataset.i));

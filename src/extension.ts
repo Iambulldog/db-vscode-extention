@@ -2,8 +2,11 @@ import * as vscode from 'vscode';
 import { openConnectionForm } from './connectionForm';
 import { ConnectionStore } from './connectionStore';
 import { ConnectionConfig, QueryResult } from './types';
-import { DriverPool } from './drivers';
+import { BatchError, DriverPool, RowUpdate } from './drivers';
+import { displayName } from './names';
+import { setHostTrust } from './tunnel';
 import { actionLog } from './actionLog';
+import { SENSITIVE_COLUMN } from './mask';
 import { CellEdit, EditContext, ResultBlock, showResults } from './resultView';
 import { checkForUpdates } from './updater';
 import { DbNode, DbTreeProvider } from './treeProvider';
@@ -16,16 +19,25 @@ function coerce(orig: unknown, text: string | null): unknown {
   if (text === null) return null;
   if (typeof orig === 'number') {
     const n = Number(text);
-    if (text.trim() === '' || Number.isNaN(n)) throw new Error(`"${text}" is not a number.`);
+    if (text.trim() === '' || !Number.isFinite(n)) throw new Error(`"${text.slice(0, 40)}" is not a number.`);
+    if (/^-?\d+$/.test(text.trim()) && !Number.isSafeInteger(n)) throw new Error('That number is too large to save without rounding.');
     return n;
   }
   if (typeof orig === 'boolean') {
     if (/^(true|1)$/i.test(text)) return true;
     if (/^(false|0)$/i.test(text)) return false;
-    throw new Error(`"${text}" is not true or false.`);
+    throw new Error(`"${text.slice(0, 40)}" is not true or false.`);
   }
   return text;
 }
+
+/** Rows to load for a table. A workspace cannot change it (application scope); it is also forced into a safe range. */
+function pageSize(): number {
+  const n = Number(vscode.workspace.getConfiguration('dbConnect').get('pageSize', 100));
+  return Number.isInteger(n) ? Math.min(Math.max(n, 1), 1000) : 100;
+}
+
+const CONTROL = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
 
 interface QueryTarget {
   connectionId: string;
@@ -58,13 +70,78 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
     const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Select connection' });
     if (!pick) return;
-    const database = await vscode.window.showInputBox({ prompt: 'Database (optional)', value: store.get(pick.id)?.database ?? '' });
+    const cfg = store.get(pick.id);
+    // Oracle keeps the service name in the Database field; that is not a schema, so it is never offered here
+    const prompt =
+      cfg?.type === 'oracle' ? 'Schema (optional, empty = your own schema)'
+      : cfg?.type === 'redis' ? 'Database number (optional, empty = 0)'
+      : 'Database (optional, you are asked when running if empty)';
+    const database = await vscode.window.showInputBox({ prompt, value: cfg?.type === 'oracle' ? '' : cfg?.database ?? '' });
+    if (database === undefined) return;
     return { connectionId: pick.id, database: database || undefined };
   };
 
+  // SSH servers: remember the fingerprint the first time (after asking), stop when it changes
+  setHostTrust(async (host, port, fp) => {
+    const key = `${host.toLowerCase()}:${port}`;
+    const known = ctx.globalState.get<Record<string, string>>('dbConnect.sshHosts', {});
+    if (known[key] === fp) return true;
+    const changed = key in known;
+    const pick = await vscode.window.showWarningMessage(
+      changed
+        ? `The SSH server ${key} has a DIFFERENT identity than before. Someone may be intercepting the connection.`
+        : `First connection to the SSH server ${key}. Is this its fingerprint?`,
+      {
+        modal: true,
+        detail: changed
+          ? `Saved:  ${known[key]}\nNow:    ${fp}\n\nOnly continue if the server was reinstalled and you can confirm the new fingerprint with its owner.`
+          : `${fp}\n\nCompare it with the fingerprint your server administrator gave you.`,
+      },
+      changed ? 'Trust the new identity' : 'Trust and connect',
+    );
+    if (!pick) return false;
+    await ctx.globalState.update('dbConnect.sshHosts', { ...known, [key]: fp });
+    return true;
+  });
+
+  /** make sure the document has a database before anything runs; asks when there is none */
+  const ensureDatabase = async (target: QueryTarget): Promise<boolean> => {
+    const cfg = await store.getWithPassword(target.connectionId);
+    if (!cfg) return false;
+    if (target.database || cfg.database || cfg.type === 'oracle' || cfg.type === 'redis') return true;
+    let names: string[];
+    try {
+      names = await (await getDriver(cfg)).databases();
+    } catch {
+      vscode.window.showErrorMessage('Could not connect. See Action Output for details.');
+      return false;
+    }
+    const pick = await vscode.window.showQuickPick(names, { placeHolder: 'Choose the database this document runs on' });
+    if (!pick) return false;
+    target.database = pick;
+    updateStatus();
+    return true;
+  };
+
+  const warnedLegacyTls = new Set<string>();
   const getDriver = async (cfg: ConnectionConfig) => {
     const t0 = Date.now();
     const fresh = !pool.has(cfg.id);
+    actionLog.addSecrets(cfg.password, cfg.ssh?.password, cfg.ssh?.passphrase);
+    if (cfg.ssl && cfg.sslAllowSelfSigned === undefined && !warnedLegacyTls.has(cfg.id)) {
+      warnedLegacyTls.add(cfg.id);
+      actionLog.log(`Security warning: ${cfg.name}`, 'This connection uses SSL but never checks the server certificate. Edit the connection and choose whether to accept a self-signed certificate.', 0, false);
+      void vscode.window.showWarningMessage(`"${cfg.name}" does not check the server certificate. Edit the connection to fix this.`, 'Edit').then((p) => {
+        if (p) void vscode.commands.executeCommand('dbConnect.editConnection', { kind: 'connection', connectionId: cfg.id, label: cfg.name });
+      });
+    }
+    if (cfg.type === 'sqlserver' && !cfg.ssl && !warnedLegacyTls.has('mssql:' + cfg.id)) {
+      warnedLegacyTls.add('mssql:' + cfg.id);
+      actionLog.log(`Security warning: ${cfg.name}`, 'This SQL Server connection is not encrypted. Edit the connection and turn on SSL if the server supports it.', 0, false);
+      void vscode.window.showWarningMessage(`"${cfg.name}" is not encrypted (SSL is off). Edit the connection to turn it on.`, 'Edit').then((p) => {
+        if (p) void vscode.commands.executeCommand('dbConnect.editConnection', { kind: 'connection', connectionId: cfg.id, label: cfg.name });
+      });
+    }
     try {
       const d = await pool.get(cfg);
       if (fresh) actionLog.log(`Connect ${cfg.name}`, `Connected to ${cfg.host}:${cfg.port}`, Date.now() - t0);
@@ -78,9 +155,21 @@ export function activate(ctx: vscode.ExtensionContext) {
   const summary = (r: QueryResult) =>
     r.columns.length ? `${r.rows.length} row(s) returned` : `${r.affectedRows ?? 0} row(s) affected`;
 
-  const runSql = async (target: QueryTarget, sqls: string[], title: string, tableEdit?: { table: string }) => {
+  /** The database a USE (MySQL, SQL Server) or SELECT n (Redis) chooses, so the rest of the same run follows it. */
+  const switchedTo = (type: ConnectionConfig['type'], sql: string): string | undefined => {
+    if (type === 'redis') return /^\s*(["']?)SELECT\1\s+(["']?)(\d+)\2\s*;?\s*$/i.exec(sql)?.[3];
+    if (type !== 'mysql' && type !== 'mariadb' && type !== 'sqlserver') return undefined;
+    const m = /^\s*USE\s+(?:`((?:[^`]|``)+)`|\[((?:[^\]]|\]\])+)\]|"((?:[^"]|"")+)"|([^\s;`\[\]"]+))\s*;?\s*$/i.exec(sql);
+    if (!m) return undefined;
+    if (m[1] !== undefined) return m[1].replace(/``/g, '`');
+    if (m[2] !== undefined) return m[2].replace(/\]\]/g, ']');
+    if (m[3] !== undefined) return m[3].replace(/""/g, '"');
+    return m[4];
+  };
+
+  const runSql = async (target: QueryTarget, sqls: string[], title: string, tableEdit?: { table: string }): Promise<ResultBlock[]> => {
     const cfg = await store.getWithPassword(target.connectionId);
-    if (!cfg) return;
+    if (!cfg) return [];
     const blocks: ResultBlock[] = [];
     actionLog.revealOnce();
     await vscode.window.withProgress(
@@ -88,12 +177,19 @@ export function activate(ctx: vscode.ExtensionContext) {
       async () => {
         try {
           const driver = await getDriver(cfg);
+          // a USE or SELECT n holds until the end of this run; the next run starts from the document's own database again
+          let current = target.database;
           for (const sql of sqls) {
             const t0 = Date.now();
             try {
-              const block: ResultBlock = { sql, result: await driver.query(sql, target.database) };
+              const block: ResultBlock = { sql, result: await driver.query(sql, current, tableEdit ? { preview: true } : undefined) };
               blocks.push(block);
               actionLog.log(sql, summary(block.result!), Date.now() - t0);
+              if (block.result?.notice) {
+                actionLog.log(sql, 'Warning: ' + block.result.notice, Date.now() - t0, false);
+                void vscode.window.showWarningMessage(block.result.notice);
+              }
+              current = block.result?.database ?? switchedTo(cfg.type, sql) ?? current;
             } catch (e) {
               blocks.push({ sql, error: (e as Error).message });
               actionLog.log(sql, (e as Error).message, Date.now() - t0, false);
@@ -101,10 +197,25 @@ export function activate(ctx: vscode.ExtensionContext) {
             }
           }
           if (tableEdit && target.database !== undefined && blocks[0]?.result) {
-            const keys = await driver.editInfo(target.database, tableEdit.table).catch(() => null);
-            if (keys) {
-              blocks[0].edit = { keys, columns: cfg.type === 'redis' ? ['value'] : undefined };
+            const t0 = Date.now();
+            const name = driver.displayName(tableEdit.table);
+            let reason: string | undefined;
+            try {
+              const info = await driver.editInfo(target.database, tableEdit.table);
+              if ('reason' in info) reason = info.reason;
+              else if (!info.keys.every((k) => blocks[0].result!.columns.includes(k))) reason = 'The key column is missing from this result.';
+              else blocks[0].edit = { keys: info.keys, columns: info.columns, locked: info.locked };
+            } catch (e) {
+              reason = 'Could not check whether this table can be edited. See Action Output.';
+              actionLog.log(`Edit check ${name}`, (e as Error).message, Date.now() - t0, false);
             }
+            if (reason) {
+              blocks[0].readOnlyReason = reason;
+              actionLog.log(`Edit check ${name}`, `Read-only: ${reason}`, Date.now() - t0);
+            }
+          }
+          if (!tableEdit) {
+            for (const b of blocks) if (b.result?.columns.length) b.readOnlyReason = 'Query results are read-only. To edit rows, open the table from the tree on the left.';
           }
         } catch (e) {
           blocks.push({ sql: sqls.join(';\n'), error: (e as Error).message });
@@ -115,10 +226,15 @@ export function activate(ctx: vscode.ExtensionContext) {
       ? (bi: number, edits: CellEdit[]) => applyEdits(target, tableEdit.table, title, blocks, bi, edits)
       : undefined;
     showResults(title, blocks, onApply);
+    return blocks;
   };
 
   const lit = (v: unknown) =>
-    v === null ? 'NULL' : typeof v === 'string' ? `'${v.length > 60 ? v.slice(0, 60) + '…' : v}'` : String(v);
+    v === null
+      ? 'NULL'
+      : typeof v === 'string'
+        ? `'${(v.length > 60 ? v.slice(0, 60) + '…' : v).replace(/'/g, "''").replace(/\r?\n/g, '\\n')}'`
+        : String(v);
 
   const applyEdits = async (
     target: QueryTarget,
@@ -127,70 +243,133 @@ export function activate(ctx: vscode.ExtensionContext) {
     blocks: ResultBlock[],
     bi: number,
     edits: CellEdit[],
-  ) => {
+  ): Promise<CellEdit[] | void> => {
     const block = blocks[bi];
     const res = block?.result;
-    if (!res || !block.edit || !edits.length) return;
+    const ed = block?.edit;
+    if (!res || !ed || !edits.length) return;
     const cfg = await store.getWithPassword(target.connectionId);
     if (!cfg) return;
-    // group by row, validate and coerce against the original values
-    type Change = { key: Record<string, unknown>; changes: Record<string, unknown>; label: string };
+    let driver;
+    try {
+      driver = await getDriver(cfg);
+    } catch {
+      vscode.window.showErrorMessage('Could not connect. See Action Output for details.');
+      return;
+    }
+    const name = driver.displayName(table);
+    // check every edit again here: the page is only a messenger
+    type Change = RowUpdate & { label: string; cells: CellEdit[] };
     const byRow = new Map<number, Change>();
+    const seen = new Set<string>();
     try {
       for (const e of edits) {
-        const row = res.rows[e.row];
-        const col = res.columns[e.col];
-        if (!row || !col || block.edit.keys.includes(col)) throw new Error('This cell cannot be edited.');
+        const row = Number.isInteger(e.row) ? res.rows[e.row] : undefined;
+        const col = Number.isInteger(e.col) ? res.columns[e.col] : undefined;
+        if (!row || col === undefined) throw new Error('This cell is outside the table.');
+        if (ed.keys.includes(col) || ed.locked?.includes(col) || (ed.columns && !ed.columns.includes(col))) {
+          throw new Error(`Column "${col}" cannot be edited.`);
+        }
+        const orig = row[col];
+        if (!(orig === null || orig === undefined || ['string', 'number', 'boolean'].includes(typeof orig))) {
+          throw new Error(`Column "${col}" holds a value that cannot be edited here.`);
+        }
+        if (e.value !== null && typeof e.value !== 'string') throw new Error('The new value is not text.');
+        if (seen.has(`${e.row}|${e.col}`)) continue;
+        seen.add(`${e.row}|${e.col}`);
         let ch = byRow.get(e.row);
         if (!ch) {
           const key: Record<string, unknown> = {};
-          for (const k of block.edit.keys) {
-            if (row[k] === null || row[k] === undefined) throw new Error(`Row ${e.row + 1} has no value for key column "${k}".`);
-            key[k] = row[k];
+          for (const k of ed.keys) {
+            const v = row[k];
+            const ok =
+              typeof v === 'string' || typeof v === 'boolean' ||
+              (typeof v === 'number' && Number.isSafeInteger(v)) ||
+              (typeof v === 'object' && v !== null && typeof (v as { _bsontype?: string })._bsontype === 'string');
+            if (!ok) throw new Error(`Row ${e.row + 1}: the key "${k}" cannot be read exactly, so the row is not edited.`);
+            key[k] = v;
           }
-          ch = { key, changes: {}, label: block.edit.keys.map((k) => `${k} = ${lit(row[k])}`).join(' AND ') };
+          ch = { key, changes: {}, cells: [], label: ed.keys.map((k) => `${k} = ${lit(row[k])}`).join(' AND ') };
           byRow.set(e.row, ch);
         }
-        ch.changes[col] = coerce(row[col], e.value);
+        const v = coerce(orig, e.value);
+        ch.changes[col] = v;
+        ch.cells.push(e);
       }
     } catch (err) {
       vscode.window.showErrorMessage((err as Error).message);
       return;
     }
-    const lines = [...byRow.values()].map(
-      (c) => `UPDATE ${table} SET ${Object.entries(c.changes).map(([k, v]) => `${k} = ${lit(v)}`).join(', ')} WHERE ${c.label}`,
-    );
+    const items = [...byRow.values()];
+    const sqlOf = (c: Change) =>
+      `UPDATE ${name} SET ${Object.entries(c.changes).map(([k, v]) => `${k} = ${lit(v)}`).join(', ')} WHERE ${c.label}`;
+    const n = items.reduce((a, c) => a + c.cells.length, 0);
+    const warning = driver.atomicBatch
+      ? 'All rows are saved together. If one fails, nothing is saved.'
+      : 'WARNING: this database cannot undo a batch. If one row fails, the rows before it stay saved.';
     const answer = await vscode.window.showWarningMessage(
-      `Apply ${edits.length} change(s) to "${table}" on ${cfg.name}?`,
-      { modal: true, detail: lines.join('\n') },
+      `Apply ${n} change(s) in ${items.length} row(s) of "${name}" on ${cfg.name}?`,
+      { modal: true, detail: `${warning}\n\n${items.map(sqlOf).join('\n')}` },
       'Apply',
     );
     if (answer !== 'Apply') return;
 
-    let done = 0;
+    const t0 = Date.now();
+    let savedIdx: number[];
+    let failure: string | undefined;
+    let unknown = false;
     try {
-      const driver = await getDriver(cfg);
-      for (const c of byRow.values()) {
-        const t0 = Date.now();
-        const label = `UPDATE ${table} SET ${Object.keys(c.changes).join(', ')} WHERE ${c.label}`;
-        try {
-          const n = await driver.updateRow(target.database ?? '', table, c.key, c.changes);
-          if (n !== 1) throw new Error(`Expected to change 1 row but ${n} changed. The row may have been modified or deleted.`);
-          done++;
-          actionLog.log(label, '1 row updated', Date.now() - t0);
-        } catch (e) {
-          actionLog.log(label, (e as Error).message, Date.now() - t0, false);
-          throw e;
-        }
-      }
-      vscode.window.showInformationMessage(`${done} row(s) updated in "${table}".`);
-    } catch (err) {
-      vscode.window.showErrorMessage(`Update failed after ${done} of ${byRow.size} row(s): ${(err as Error).message}`);
+      await driver.updateRows(target.database ?? '', table, items);
+      savedIdx = items.map((_, i) => i);
+    } catch (e) {
+      failure = (e as Error).message;
+      savedIdx = e instanceof BatchError ? e.saved : [];
+      unknown = e instanceof BatchError && e.unknown;
     }
-    // reload the table so the grid shows what is really stored
-    const limit = vscode.workspace.getConfiguration('dbConnect').get<number>('pageSize', 100);
-    const driver = await getDriver(cfg).catch(() => undefined);
-    if (driver) await runSql(target, [driver.previewQuery(table, limit)], title, { table });
+    // values of columns that look like secrets are never written to the log
+    // in Redis the key and field columns are names, not secrets, so they stay; the value is hidden when the name suggests a secret
+    const redis = cfg.type === 'redis';
+    const secretName = /pass|pwd|secret|token|cred|salt|otp|auth|jwt|sess|(^|[^a-z])pin([^a-z]|$)|(api|private|access|signing|encryption)[ _.:-]?key/i;
+    const hideName = (c: Change) => Object.values(c.key).some((v) => secretName.test(String(v))) || secretName.test(table);
+    const logOf = (c: Change) =>
+      `UPDATE ${name} SET ${Object.entries(c.changes).map(([k, v]) => `${k} = ${redis ? (hideName(c) ? '***' : lit(v)) : SENSITIVE_COLUMN.test(k) ? '***' : lit(v)}`).join(', ')} WHERE ${Object.entries(c.key).map(([k, v]) => `${k} = ${redis ? lit(v) : SENSITIVE_COLUMN.test(k) ? '***' : lit(v)}`).join(' AND ')}`;
+    for (const i of savedIdx) actionLog.log(logOf(items[i]), '1 row updated', Date.now() - t0);
+    if (failure === undefined) {
+      actionLog.log(`Saved ${items.length} row(s) of ${name}`, driver.atomicBatch ? 'Committed as one transaction' : 'Done', Date.now() - t0);
+      vscode.window.showInformationMessage(`${items.length} row(s) updated in "${name}".`);
+      // show what is really stored
+      const shown = await runSql(target, [driver.previewQuery(table, pageSize(), target.database)], title, { table });
+      const bad = shown.find((b) => b.error);
+      if (bad) {
+        // the save worked; only showing the table again failed
+        actionLog.log(`Refresh ${name}`, bad.error!, Date.now() - t0, false);
+        vscode.window.showWarningMessage(`Your changes were saved, but the table could not be shown again: ${bad.error}`);
+      }
+      return;
+    }
+    if (unknown) {
+      // the answer to COMMIT never arrived: it may or may not be stored, so never say "not saved"
+      actionLog.log(`Save of ${name}: result unknown`, failure, Date.now() - t0, false);
+      vscode.window.showWarningMessage(`${failure} Open the table again and check the rows before you edit them again.`);
+      void runSql(target, [driver.previewQuery(table, pageSize(), target.database)], title, { table });
+      return [];
+    }
+    actionLog.log(`Save failed for ${name}`, failure + (driver.atomicBatch ? ' Nothing was saved (rolled back).' : ''), Date.now() - t0, false);
+    // keep the page as it is, so what was typed is not lost; mark only the rows that really were written
+    const committed: CellEdit[] = [];
+    for (const i of savedIdx) {
+      const c = items[i];
+      for (const cell of c.cells) {
+        res.rows[cell.row][res.columns[cell.col]] = c.changes[res.columns[cell.col]];
+        committed.push(cell);
+      }
+    }
+    vscode.window.showErrorMessage(
+      driver.atomicBatch
+        ? 'Nothing was saved (rolled back). Your changes are still in the grid. See Action Output for the reason.'
+        : `${savedIdx.length} of ${items.length} row(s) were saved before the problem. The others are still in the grid. See Action Output.`,
+    );
+    return committed;
   };
 
   const nodeArg = (n?: DbNode) => n?.connectionId;
@@ -227,7 +406,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (!target) return;
       const type = store.get(target.connectionId)?.type;
       const content =
-        type === 'mongodb' ? `db.getCollection("${n?.table ?? 'collection'}").find({}).limit(20)`
+        type === 'mongodb' ? `db.getCollection(${JSON.stringify(n?.table ?? 'collection')}).find({}).limit(20)`
         : type === 'redis' ? (n?.table ? `GET ${JSON.stringify(n.table)}` : 'PING')
         : '';
       const doc = await vscode.workspace.openTextDocument({
@@ -249,14 +428,71 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (!n?.connectionId || !n.table) return;
       const cfg = await store.getWithPassword(n.connectionId);
       if (!cfg) return;
-      const driver = await getDriver(cfg).catch((e) => {
-        vscode.window.showErrorMessage(e.message);
+      const driver = await getDriver(cfg).catch(() => {
+        vscode.window.showErrorMessage('Could not connect. See Action Output for details.');
         return undefined;
       });
       if (!driver) return;
-      const limit = vscode.workspace.getConfiguration('dbConnect').get<number>('pageSize', 100);
-      const sql = driver.previewQuery(n.table, limit);
-      await runSql({ connectionId: n.connectionId, database: n.database }, [sql], n.table, { table: n.table });
+      const sql = driver.previewQuery(n.table, pageSize(), n.database);
+      await runSql({ connectionId: n.connectionId, database: n.database }, [sql], driver.displayName(n.table), { table: n.table });
+    }),
+    vscode.commands.registerCommand('dbConnect.copyName', async (n?: DbNode) => {
+      if (!n?.table) return;
+      const cfg = n.connectionId ? store.get(n.connectionId) : undefined;
+      const readable = cfg && (cfg.type === 'postgres' || cfg.type === 'sqlserver') ? displayName(n.table) : n.table;
+      await vscode.env.clipboard.writeText(readable);
+    }),
+    vscode.commands.registerCommand('dbConnect.tableInfo', async (n?: DbNode) => {
+      if (!n?.connectionId || !n.table) return;
+      const cfg = await store.getWithPassword(n.connectionId);
+      if (!cfg) return;
+      try {
+        const driver = await getDriver(cfg);
+        const cols = await driver.columns(n.database ?? '', n.table);
+        const t0 = Date.now();
+        const name = driver.displayName(n.table);
+        const result: QueryResult = {
+          columns: ['Column', 'Type', 'Nullable', 'Key'],
+          rows: cols.map((c) => ({ Column: c.name, Type: c.type, Nullable: c.nullable ? 'YES' : 'NO', Key: c.key ?? '' })),
+          durationMs: 0,
+          sql: `Table Inspector: ${name}`,
+        } as QueryResult;
+        const blocks: ResultBlock[] = [{ sql: `Table Inspector: ${name}`, result }];
+        if (!['mongodb', 'redis'].includes(cfg.type)) {
+          try {
+            const cnt = await driver.query(`SELECT COUNT(*) AS total_rows FROM ${driver.quoteTable(n.table, n.database)}`, n.database, { preview: true });
+            blocks.push({ sql: 'Row count', result: cnt });
+          } catch { /* count is optional */ }
+        }
+        actionLog.log(`Inspect ${name}`, `${cols.length} column(s)`, Date.now() - t0);
+        showResults(`${name} (info)`, blocks);
+      } catch (e) {
+        actionLog.log(`Inspect ${n.table}`, (e as Error).message, 0, false);
+        vscode.window.showErrorMessage('Could not read the table details. See Action Output.');
+      }
+    }),
+    vscode.commands.registerCommand('dbConnect.alterTable', async (n?: DbNode) => {
+      if (!n?.connectionId || !n.table) return;
+      const cfg = await store.getWithPassword(n.connectionId);
+      if (!cfg) return;
+      if (cfg.type === 'mongodb' || cfg.type === 'redis') {
+        vscode.window.showInformationMessage('Alter Table is only available for SQL databases.');
+        return;
+      }
+      const driver = await getDriver(cfg).catch(() => {
+        vscode.window.showErrorMessage('Could not connect. See Action Output for details.');
+        return undefined;
+      });
+      if (!driver) return;
+      const content = alterTemplate(driver, cfg.type, n.table, n.database);
+      if (!content) {
+        vscode.window.showErrorMessage('This table name has line breaks, control characters, a semicolon or a comment marker, so no template was made.');
+        return;
+      }
+      const doc = await vscode.workspace.openTextDocument({ language: 'sql', content });
+      targets.set(doc.uri.toString(), { connectionId: n.connectionId, database: n.database });
+      await vscode.window.showTextDocument(doc);
+      updateStatus();
     }),
     vscode.commands.registerCommand('dbConnect.runQuery', async () => {
       const ed = vscode.window.activeTextEditor;
@@ -270,11 +506,21 @@ export function activate(ctx: vscode.ExtensionContext) {
         updateStatus();
       }
       const text = ed.selection.isEmpty ? ed.document.getText() : ed.document.getText(ed.selection);
-      const sqls = splitSql(text);
+      const sqls = splitSql(text, store.get(target.connectionId)?.type);
       if (!sqls.length) return;
+      if (!(await ensureDatabase(target))) return;
       await runSql(target, sqls, 'Query Result');
     }),
     vscode.window.registerWebviewViewProvider(ActionLogViewId, actionLog, { webviewOptions: { retainContextWhenHidden: true } }),
+    vscode.commands.registerCommand('dbConnect.forgetSshHost', async () => {
+      const known = ctx.globalState.get<Record<string, string>>('dbConnect.sshHosts', {});
+      const keys = Object.keys(known);
+      if (!keys.length) return void vscode.window.showInformationMessage('No SSH servers are remembered yet.');
+      const pick = await vscode.window.showQuickPick(keys, { placeHolder: 'Forget which SSH server? You will be asked to confirm its fingerprint again.' });
+      if (!pick) return;
+      const { [pick]: _gone, ...rest } = known;
+      await ctx.globalState.update('dbConnect.sshHosts', rest);
+    }),
     vscode.commands.registerCommand('dbConnect.clearActionOutput', () => actionLog.clear()),
     vscode.commands.registerCommand('dbConnect.checkForUpdates', () => checkForUpdates(ctx, true)),
     { dispose: () => void pool.closeAll() },
@@ -285,43 +531,174 @@ export function activate(ctx: vscode.ExtensionContext) {
   }
 }
 
-/** Split on top-level semicolons, ignoring those in quotes and comments. */
-export function splitSql(text: string): string[] {
+const WORD = /[\w$\u0080-\uffff]/;
+
+/**
+ * Split a document into statements the way the server of this type reads them.
+ *  - MySQL / MariaDB: backslash escapes, `#` and `-- ` comments, optimizer hints (plus and bang block comments) kept
+ *  - PostgreSQL: no backslash escape (except E'..'), $tag$..$tag$ bodies stay whole, nested block comments
+ *  - SQL Server: [bracketed] names, a DECLARE / BEGIN / IF / WHILE / CREATE PROC.. runs to the next GO line, GO separates batches
+ *  - Oracle: no backslash escape, q-quoted strings, a BEGIN / DECLARE / CREATE PROCEDURE.. block runs to a line holding only `/`
+ *  - Redis: one command per line, nothing is a comment, nothing is split on `;`
+ *  - MongoDB / unknown: quotes with backslash escapes, `;` splits, `--` is not a comment for MongoDB
+ */
+export function splitSql(text: string, type?: ConnectionConfig['type']): string[] {
+  if (type === 'redis') return text.split(/\r\n|\n|\r/).map((l) => l.trim()).filter(Boolean);
+  const my = type === 'mysql' || type === 'mariadb';
+  const pg = type === 'postgres';
+  const ms = type === 'sqlserver';
+  const ora = type === 'oracle';
+  const mongo = type === 'mongodb';
   const out: string[] = [];
   let cur = '';
-  let quote: string | null = null;
-  for (let i = 0; i < text.length; i++) {
+  let block = false;
+  const flush = () => {
+    if (cur.trim()) out.push(cur.trim());
+    cur = '';
+    block = false;
+  };
+  const blockStart = (rest: string) =>
+    ms ? /^(declare|begin|if|while|create\s+(or\s+alter\s+)?(proc|procedure|function|trigger|view)|alter\s+(proc|procedure|function|trigger|view))\b/i.test(rest)
+    : ora ? /^(begin|declare|create\s+(or\s+replace\s+)?(editionable\s+|noneditionable\s+)?(function|procedure|package|trigger|type))\b/i.test(rest)
+    : false;
+  let i = 0;
+  while (i < text.length) {
     const ch = text[i];
     const next = text[i + 1];
-    if (quote) {
-      cur += ch;
-      if (ch === '\\' && quote !== '`') {
-        cur += next ?? '';
-        i++;
-      } else if (ch === quote) quote = null;
-      continue;
+    const lineStart = i === 0 || text[i - 1] === '\n';
+    // a line with only "/" (Oracle) or GO (SQL Server) ends the statement
+    if (lineStart && (ms || ora)) {
+      const m = (ms ? /^[ \t]*GO(?:[ \t]+\d+)?[ \t]*(?:\r?\n|$)/i : /^[ \t]*\/[ \t]*(?:\r?\n|$)/).exec(text.slice(i, i + 200));
+      if (m) {
+        flush();
+        i += m[0].length;
+        continue;
+      }
     }
-    if (ch === '-' && next === '-') {
+    if (!cur.trim() && !/\s/.test(ch) && ch !== '-' && ch !== '/' && ch !== '#') block = blockStart(text.slice(i, i + 120));
+    // comments
+    if (ch === '-' && next === '-' && (!my || /^(\s|$)/.test(text[i + 2] ?? '')) && !mongo) {
       const end = text.indexOf('\n', i);
       i = end === -1 ? text.length : end;
       cur += '\n';
+      i++;
+      continue;
+    }
+    if (my && ch === '#') {
+      const end = text.indexOf('\n', i);
+      i = end === -1 ? text.length : end;
       continue;
     }
     if (ch === '/' && next === '*') {
-      const end = text.indexOf('*/', i + 2);
-      i = end === -1 ? text.length : end + 1;
+      const keep = my && text[i + 2] === '!' || text[i + 2] === '+';
+      let j = i + 2;
+      let depth = 1;
+      while (j < text.length && depth) {
+        if ((pg || ms) && text[j] === '/' && text[j + 1] === '*') { depth++; j += 2; }
+        else if (text[j] === '*' && text[j + 1] === '/') { depth--; j += 2; }
+        else j++;
+      }
+      if (keep) cur += text.slice(i, j);
+      else cur += ' ';
+      i = j;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') quote = ch;
-    if (ch === ';') {
-      if (cur.trim()) out.push(cur.trim());
-      cur = '';
+    // dollar quoting
+    if (pg && ch === '$' && !(i > 0 && WORD.test(text[i - 1]))) {
+      const m = /^\$([A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/.exec(text.slice(i, i + 100));
+      if (m) {
+        const end = text.indexOf(m[0], i + m[0].length);
+        const stop = end === -1 ? text.length : end + m[0].length;
+        cur += text.slice(i, stop);
+        i = stop;
+        continue;
+      }
+    }
+    // [bracketed] names
+    if (ms && ch === '[') {
+      let j = i + 1;
+      while (j < text.length) {
+        if (text[j] === ']' && text[j + 1] === ']') j += 2;
+        else if (text[j] === ']') { j++; break; }
+        else j++;
+      }
+      cur += text.slice(i, j);
+      i = j;
+      continue;
+    }
+    // q'[ ... ]' strings
+    if (ora && ch === "'" && /^[qQ]$/.test(text[i - 1] ?? '') && !(i > 1 && WORD.test(text[i - 2])) && next && !/\s/.test(next)) {
+      const close = ({ '[': ']', '{': '}', '(': ')', '<': '>' } as Record<string, string>)[next] ?? next;
+      const end = text.indexOf(close + "'", i + 2);
+      const stop = end === -1 ? text.length : end + 2;
+      cur += text.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    // quoted text
+    if (ch === "'" || ch === '"' || (my && ch === '`')) {
+      const escapes = my || mongo || type === undefined ? ch !== '`' : pg && ch === "'" && /^[eE]$/.test(text[i - 1] ?? '') && !(i > 1 && WORD.test(text[i - 2]));
+      let j = i + 1;
+      while (j < text.length) {
+        if (escapes && text[j] === '\\') j += 2;
+        else if (text[j] === ch) { j++; break; }
+        else j++;
+      }
+      cur += text.slice(i, Math.min(j, text.length));
+      i = j;
+      continue;
+    }
+    if (ch === ';' && !block) {
+      flush();
+      i++;
       continue;
     }
     cur += ch;
+    i++;
   }
-  if (cur.trim()) out.push(cur.trim());
+  flush();
   return out;
+}
+
+/** Starting point for ALTER TABLE in the dialect of the server. Every line is a comment. */
+export function alterTemplate(
+  driver: { quoteIdent(n: string): string; quoteTable(t: string, db?: string): string; displayName(t: string): string },
+  type: ConnectionConfig['type'],
+  table: string,
+  database?: string,
+): string | undefined {
+  // a name holding ; or a comment marker could end the statement early or hide the rest, so no template is made for it
+  const unsafe = (x?: string) => !!x && (CONTROL.test(x) || /;|--|\/\*|\*\//.test(x));
+  if (unsafe(table) || unsafe(database)) return undefined;
+  // sp_rename does not accept a database name in front of the table
+  const q = type === 'sqlserver' ? driver.quoteTable(table) : driver.quoteTable(table, database);
+  const col = driver.quoteIdent('new_column');
+  const renamed = driver.quoteIdent('renamed_column');
+  let add: string, drop: string, rename: string;
+  if (type === 'sqlserver') {
+    add = `ALTER TABLE ${q} ADD ${col} NVARCHAR(255) NULL;`;
+    drop = `ALTER TABLE ${q} DROP COLUMN ${col};`;
+    const lit = (x: string) => x.replace(/'/g, "''");
+    rename = `EXEC sp_rename N'${lit(q)}.${lit(col)}', N'renamed_column', 'COLUMN';`;
+  } else if (type === 'oracle') {
+    add = `ALTER TABLE ${q} ADD (${col} VARCHAR2(255));`;
+    drop = `ALTER TABLE ${q} DROP COLUMN ${col};`;
+    rename = `ALTER TABLE ${q} RENAME COLUMN ${col} TO ${renamed};`;
+  } else {
+    add = `ALTER TABLE ${q} ADD COLUMN ${col} VARCHAR(255);`;
+    drop = `ALTER TABLE ${q} DROP COLUMN ${col};`;
+    rename = `ALTER TABLE ${q} RENAME COLUMN ${col} TO ${renamed};`;
+  }
+  return (
+    [
+      `-- Alter table ${driver.displayName(table)}. Remove the leading -- from the statement you need, select it and press Cmd+Enter.`,
+      '-- Nothing runs until you do.',
+      '',
+      `-- ${add}`,
+      `-- ${drop}`,
+      `-- ${rename}`,
+    ].join('\n') + '\n'
+  );
 }
 
 export function deactivate() {}

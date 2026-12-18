@@ -2,26 +2,39 @@ import * as sql from 'mssql';
 import oracledb = require('oracledb');
 import { createClient } from 'redis';
 import type { Driver } from './drivers';
+import { EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
+import { displayName, joinName, splitName } from './names';
 import { ColumnInfo, ConnectionConfig, QueryResult } from './types';
+
+const verify = (c: ConnectionConfig) => c.sslAllowSelfSigned === false;
 
 /* ───────────────────────── SQL Server ───────────────────────── */
 
 const br = (n: string) => '[' + n.replace(/]/g, ']]') + ']';
 
-/** [db].[schema].[table]; a table without a schema lives in dbo */
-const mssqlFull = (db: string, t: string) => {
-  const parts = t.split('.');
-  return [db, parts.length > 1 ? parts[0] : 'dbo', parts[parts.length - 1]].map(br).join('.');
+/** [schema, table]; a table listed without a schema lives in dbo */
+const mssqlParts = (t: string): [string, string] => {
+  const p = splitName(t);
+  return p.length > 1 ? [p[0], p[1]] : ['dbo', p[0]];
 };
+/** [db].[schema].[table] */
+const mssqlFull = (db: string, t: string) => [db, ...mssqlParts(t)].map(br).join('.');
+/** column types whose value comes back rounded or cut, so they cannot be matched or saved exactly */
+const MSSQL_INEXACT = /^(decimal|numeric|money|smallmoney|float|real)$/i;
+const MSSQL_TIME = /^(date|datetime|datetime2|datetimeoffset|smalldatetime|time|timestamp)$/i;
 
 export class MssqlDriver implements Driver {
   private pool?: sql.ConnectionPool;
+  readonly atomicBatch = true;
   constructor(private readonly cfg: ConnectionConfig) {}
 
   async connect() {
+    this.pool = await this.makePool();
+  }
+  private makePool(): Promise<sql.ConnectionPool> {
     const c = this.cfg;
     const timeout = (c.connectTimeout ?? 10) * 1000;
-    this.pool = await new sql.ConnectionPool({
+    return new sql.ConnectionPool({
       server: c.host,
       port: c.port,
       user: c.username || undefined,
@@ -30,7 +43,12 @@ export class MssqlDriver implements Driver {
       connectionTimeout: timeout,
       requestTimeout: 0,
       pool: { max: 1, min: 1 },
-      options: { encrypt: !!c.ssl, trustServerCertificate: true },
+      options: {
+        encrypt: !!c.ssl,
+        // older connections never checked the certificate; new ones do unless the user accepted a self-signed one
+        trustServerCertificate: c.ssl ? !verify(c) : false,
+        ...(c.tlsServerName ? { serverName: c.tlsServerName } : {}),
+      },
     }).connect();
   }
   private get p() {
@@ -54,7 +72,7 @@ export class MssqlDriver implements Driver {
       `SELECT s.name AS sch, t.name AS tbl FROM ${br(db)}.sys.tables t
        JOIN ${br(db)}.sys.schemas s ON s.schema_id = t.schema_id ORDER BY s.name, t.name`,
     );
-    return r.recordset.map((x) => (x.sch === 'dbo' ? String(x.tbl) : `${x.sch}.${x.tbl}`));
+    return r.recordset.map((x) => (x.sch === 'dbo' ? joinName(String(x.tbl)) : joinName(String(x.sch), String(x.tbl))));
   }
   async columns(db: string, table: string): Promise<ColumnInfo[]> {
     const req = this.p.request();
@@ -75,59 +93,127 @@ export class MssqlDriver implements Driver {
       key: x.k ?? undefined,
     }));
   }
-  async query(text: string, database?: string): Promise<QueryResult> {
+  async query(text: string, database?: string, opts?: { preview?: boolean }): Promise<QueryResult> {
     const start = Date.now();
-    const r = await this.p.request().query((database ? `USE ${br(database)};\n` : '') + text);
+    const db = database ?? this.cfg.database;
+    // always choose the database again: a USE typed earlier, or a connection that was dropped and reopened, must not decide this one
+    if (db) await this.p.request().batch(`USE ${br(db)}`);
+    // Opening a table must not hang on a lock. No transaction here: the pool has one connection, so a rollback would
+    // also undo a transaction the user left open. Calls are queued per connection, so nothing runs in between.
+    const before = opts?.preview ? Number((await this.p.request().batch('SELECT @@LOCK_TIMEOUT AS t')).recordset?.[0]?.t ?? -1) : 0;
+    let r: sql.IResult<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    let now: string | undefined;
+    try {
+      if (opts?.preview) await this.p.request().batch('SET LOCK_TIMEOUT 10000');
+      r = await this.p.request().batch(text);
+      // a USE can sit anywhere in a batch: ask the server where it ended up
+      if (!opts?.preview && /\buse\b/i.test(text)) now = (await this.p.request().batch('SELECT DB_NAME() AS d').catch(() => undefined))?.recordset?.[0]?.d;
+    } finally {
+      if (opts?.preview) await this.p.request().batch(`SET LOCK_TIMEOUT ${before}`).catch(() => undefined);
+    }
     const rs = r.recordset;
     const durationMs = Date.now() - start;
     if (rs && rs.columns && Object.keys(rs.columns).length) {
-      return { columns: Object.keys(rs.columns), rows: [...rs] as Record<string, unknown>[], durationMs, sql: text };
+      return { columns: Object.keys(rs.columns), rows: [...rs] as Record<string, unknown>[], durationMs, sql: text, database: now };
     }
     const affected = (r.rowsAffected ?? []).reduce((a, b) => a + b, 0);
-    return { columns: [], rows: [], affectedRows: affected, durationMs, sql: text };
+    return { columns: [], rows: [], affectedRows: affected, durationMs, sql: text, database: now };
   }
-  previewQuery(t: string, limit: number) {
-    return `SELECT TOP ${limit} * FROM ${this.quoteIdent(t)}`;
+  quoteTable(t: string, db?: string) {
+    return (db ? [db, ...mssqlParts(t)] : mssqlParts(t)).map(br).join('.');
+  }
+  displayName(t: string) {
+    return displayName(t);
+  }
+  previewQuery(t: string, limit: number, db?: string) {
+    return `SELECT TOP ${limit} * FROM ${this.quoteTable(t, db)}`;
   }
   quoteIdent(n: string) {
-    return n.split('.').map(br).join('.');
+    return br(n);
   }
-  async editInfo(db: string, t: string) {
-    const keys = (await this.columns(db, t)).filter((c) => c.key === 'PRI').map((c) => c.name);
-    return keys.length ? keys : null;
+  async editInfo(db: string, t: string): Promise<EditInfo> {
+    const cols = await this.columns(db, t);
+    const keys = cols.filter((c) => c.key === 'PRI');
+    if (!keys.length) return { reason: 'This table has no primary key, so a row cannot be identified safely.' };
+    const bad = keys.find((k) => MSSQL_INEXACT.test(k.type) || MSSQL_TIME.test(k.type));
+    if (bad) return { reason: `Key column "${bad.name}" (${bad.type}) cannot be read back exactly, so a row could be matched wrongly.` };
+    const req = this.p.request();
+    req.input('name', sql.NVarChar, mssqlFull(db, t));
+    const r = await req.query(
+      `SELECT name FROM ${br(db)}.sys.columns WHERE object_id = OBJECT_ID(@name)
+         AND (is_computed = 1 OR is_identity = 1 OR system_type_id = 189)`,
+    );
+    const locked = new Set<string>(r.recordset.map((x) => String(x.name)));
+    for (const c of cols) if (MSSQL_INEXACT.test(c.type)) locked.add(c.name); // the value shown may be rounded
+    return { keys: keys.map((k) => k.name), locked: [...locked] };
   }
-  async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>) {
+  async updateRows(db: string, t: string, items: RowUpdate[]) {
+    // a separate connection: a transaction the user left open on the main one is not touched or committed
+    const pool = await this.makePool();
+    const tx = new sql.Transaction(pool);
+    let ok = false;
+    try {
+      await transact(items, {
+        begin: async () => {
+          await tx.begin();
+          await new sql.Request(tx).batch('SET LOCK_TIMEOUT 10000');
+        },
+        run: (i) => this.updateRow(db, t, i.key, i.changes, tx),
+        commit: async () => void (await tx.commit()),
+        rollback: async () => void (await tx.rollback()),
+      });
+      ok = true;
+    } finally {
+      // a running statement refuses ROLLBACK and pool.close() waits for it forever: cut the connection, the server then rolls back
+      if (!ok) (tx as unknown as { _acquiredConnection?: { close(): void } })._acquiredConnection?.close();
+      await withDeadline(3000, pool.close()).catch(() => undefined);
+    }
+  }
+  async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>, tx?: sql.Transaction) {
     const ks = Object.keys(key);
     const cs = Object.keys(changes);
-    const req = this.p.request();
+    const req = tx ? new sql.Request(tx) : this.p.request();
     cs.forEach((c, i) => req.input(`c${i}`, changes[c] as never));
     ks.forEach((k, i) => req.input(`k${i}`, key[k] as never));
     const stmt = `UPDATE ${mssqlFull(db, t)} SET ${cs.map((c, i) => `${br(c)} = @c${i}`).join(', ')} WHERE ${ks.map((k, i) => `${br(k)} = @k${i}`).join(' AND ')}`;
-    const r = await req.query(stmt);
-    return (r.rowsAffected ?? []).reduce((a, b) => a + b, 0);
+    // @@ROWCOUNT counts only this UPDATE, not rows written by triggers
+    const r = await req.query(`SET NOCOUNT ON; ${stmt}; SELECT @@ROWCOUNT AS n`);
+    const sets = r.recordsets as unknown as { n: number }[][];
+    return Number(sets[sets.length - 1][0].n);
   }
 }
 
 /* ───────────────────────── Oracle (thin mode, no client needed) ───────────────────────── */
 
 oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
-oracledb.fetchAsString = [oracledb.CLOB];
+oracledb.fetchAsString = [oracledb.CLOB, oracledb.NUMBER]; // text keeps every digit
 
 const dq = (n: string) => '"' + n.replace(/"/g, '""') + '"';
 
+/** Oracle types that are read as a JavaScript date or a rounded number, so a key of that type cannot be matched exactly */
+const ORA_INEXACT = /^(DATE|TIMESTAMP.*|FLOAT|BINARY_FLOAT|BINARY_DOUBLE|INTERVAL.*)$/i;
+
 export class OracleDriver implements Driver {
   private conn?: oracledb.Connection;
+  readonly atomicBatch = true;
+  private me = '';
   constructor(private readonly cfg: ConnectionConfig) {}
 
   async connect() {
+    if (!this.cfg.database) throw new Error('Oracle needs the service name in the Database field (for example XEPDB1 or FREEPDB1).');
+    this.conn = await this.create();
+    this.me = String(((await this.conn.execute<{ U: string }>('SELECT USER AS u FROM dual')).rows ?? [])[0]?.U ?? this.cfg.username.toUpperCase());
+  }
+  private async create(): Promise<oracledb.Connection> {
     const c = this.cfg;
-    if (!c.database) throw new Error('Oracle needs the service name in the Database field (for example XEPDB1 or FREEPDB1).');
-    this.conn = await oracledb.getConnection({
+    const conn = await oracledb.getConnection({
       user: c.username,
       password: c.password,
       connectString: `${c.ssl ? 'tcps://' : ''}${c.host}:${c.port}/${c.database}`,
       connectTimeout: c.connectTimeout ?? 10,
     } as oracledb.ConnectionAttributes);
+    await conn.execute("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' NLS_NUMERIC_CHARACTERS = '.,'");
+    return conn;
   }
   private get c() {
     if (!this.conn) throw new Error('Not connected');
@@ -138,14 +224,14 @@ export class OracleDriver implements Driver {
     this.conn = undefined;
   }
   async version() {
+    await this.c.ping(); // the version is cached, so ask the server if it is still there
     return this.c.oracleServerVersionString ?? String(this.c.oracleServerVersion);
   }
   async databases() {
     // In Oracle a "database" in the tree is a schema (user)
     const r = await this.c.execute<{ USERNAME: string }>('SELECT username FROM all_users ORDER BY username');
     const names = (r.rows ?? []).map((x) => x.USERNAME);
-    const me = this.cfg.username.toUpperCase();
-    return [...names.filter((n) => n === me), ...names.filter((n) => n !== me)];
+    return [...names.filter((n) => n === this.me), ...names.filter((n) => n !== this.me)];
   }
   async tables(owner: string) {
     const r = await this.c.execute<{ TABLE_NAME: string }>(
@@ -172,9 +258,18 @@ export class OracleDriver implements Driver {
     }));
   }
   async query(text: string, schema?: string): Promise<QueryResult> {
-    if (schema) await this.c.execute(`ALTER SESSION SET CURRENT_SCHEMA = ${dq(schema)}`);
+    // the service name is usually not a schema (an older connection used the Database field as a prefill), unless a user of that name really exists
+    let owner = this.me;
+    if (schema) {
+      if (schema !== this.cfg.database) owner = schema;
+      else {
+        const u = await this.c.execute<{ N: number }>('SELECT 1 AS n FROM all_users WHERE username = :n', { n: schema });
+        if (u.rows?.length) owner = schema;
+      }
+    }
+    await this.c.execute(`ALTER SESSION SET CURRENT_SCHEMA = ${dq(owner)}`);
     const start = Date.now();
-    const r = await this.c.execute(text.replace(/;\s*$/, ''), [], { autoCommit: true, maxRows: 1000 });
+    const r = await this.c.execute((/^\s*(begin|declare|create\s+(or\s+replace\s+)?(\w+\s+)?(function|procedure|package|trigger|type))\b/i.test(text) ? text : text.replace(/;\s*$/, '')), [], { autoCommit: true, maxRows: 1000 });
     const durationMs = Date.now() - start;
     if (r.metaData?.length) {
       return {
@@ -184,26 +279,80 @@ export class OracleDriver implements Driver {
         sql: text,
       };
     }
-    return { columns: [], rows: [], affectedRows: r.rowsAffected ?? 0, durationMs, sql: text };
+    const notice = await this.compileProblems(text, owner);
+    return { columns: [], rows: [], affectedRows: r.rowsAffected ?? 0, durationMs, sql: text, ...(notice ? { notice } : {}) };
   }
-  previewQuery(t: string, limit: number) {
-    return `SELECT * FROM ${dq(t)} FETCH FIRST ${limit} ROWS ONLY`;
+  /** A procedure with errors is still created (INVALID), and the server says nothing; ask for the errors. */
+  private async compileProblems(text: string, owner: string): Promise<string | undefined> {
+    const m = /^\s*create\s+(?:or\s+replace\s+)?(?:(?:non)?editionable\s+)?(function|procedure|package(?:\s+body)?|trigger|type(?:\s+body)?)\s+(?:("(?:[^"]|"")+"|[\w$#]+)\s*\.\s*)?("(?:[^"]|"")+"|[\w$#]+)/i.exec(text);
+    if (!m) return undefined;
+    const id = (x: string) => (x.startsWith('"') ? x.slice(1, -1).replace(/""/g, '"') : x.toUpperCase());
+    try {
+      const r = await this.c.execute<{ LINE: number; TEXT: string }>(
+        `SELECT line, text FROM all_errors WHERE owner = :o AND name = :n AND type = :t AND attribute = 'ERROR' ORDER BY sequence FETCH FIRST 3 ROWS ONLY`,
+        { o: m[2] ? id(m[2]) : owner, n: id(m[3]), t: m[1].toUpperCase().replace(/\s+/g, ' ') },
+      );
+      const rows = r.rows ?? [];
+      if (!rows.length) return undefined;
+      return `${m[1].toUpperCase()} ${id(m[3])} was created but has errors and is INVALID: ` + rows.map((x) => `line ${x.LINE}: ${String(x.TEXT).trim()}`).join(' | ');
+    } catch {
+      return undefined; // no right to read the errors: say nothing rather than guess
+    }
+  }
+  quoteTable(t: string, owner?: string) {
+    return (owner ? dq(owner) + '.' : '') + dq(t);
+  }
+  displayName(t: string) {
+    return t;
+  }
+  previewQuery(t: string, limit: number, owner?: string) {
+    return `SELECT * FROM ${this.quoteTable(t, owner)} FETCH FIRST ${limit} ROWS ONLY`;
   }
   quoteIdent(n: string) {
     return dq(n);
   }
-  async editInfo(owner: string, t: string) {
-    const keys = (await this.columns(owner, t)).filter((c) => c.key === 'PRI').map((c) => c.name);
-    return keys.length ? keys : null;
+  async editInfo(owner: string, t: string): Promise<EditInfo> {
+    const keys = (await this.columns(owner, t)).filter((c) => c.key === 'PRI');
+    if (!keys.length) return { reason: 'This table has no primary key, so a row cannot be identified safely.' };
+    const bad = keys.find((k) => ORA_INEXACT.test(k.type));
+    if (bad) return { reason: `Key column "${bad.name}" (${bad.type}) cannot be read back exactly, so a row could be matched wrongly.` };
+    return { keys: keys.map((k) => k.name) };
   }
-  async updateRow(owner: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>) {
+  async updateRows(owner: string, t: string, items: RowUpdate[]) {
+    // a separate connection: a transaction the user left open on the main one is not touched or committed
+    const w = await this.create();
+    let ok = false;
+    try {
+      w.callTimeout = 15000;
+      await transact(items, {
+        begin: async () => undefined, // Oracle opens a transaction with the first change
+        run: async (i) => {
+          // wait for a lock 5 seconds at most, on the table and then on the row, instead of hanging
+          await w.execute(`LOCK TABLE ${this.quoteTable(t, owner)} IN ROW EXCLUSIVE MODE WAIT 5`);
+          const ks = Object.keys(i.key);
+          const b: Record<string, unknown> = {};
+          ks.forEach((k, n) => (b[`k${n}`] = i.key[k]));
+          await w.execute(`SELECT 1 FROM ${this.quoteTable(t, owner)} WHERE ${ks.map((k, n) => `${dq(k)} = :k${n}`).join(' AND ')} FOR UPDATE WAIT 5`, b as oracledb.BindParameters);
+          return this.updateRow(owner, t, i.key, i.changes, false, w);
+        },
+        commit: async () => void (await w.commit()),
+        rollback: async () => void (await w.rollback()),
+      });
+      ok = true;
+    } finally {
+      // if a call is stuck, break it first so that close() does not wait for it
+      if (!ok) await withDeadline(2000, Promise.resolve((w as unknown as { break?: () => Promise<void> }).break?.())).catch(() => undefined);
+      await withDeadline(3000, w.close()).catch(() => undefined);
+    }
+  }
+  async updateRow(owner: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>, autoCommit = true, conn?: oracledb.Connection) {
     const ks = Object.keys(key);
     const cs = Object.keys(changes);
     const binds: Record<string, unknown> = {};
     cs.forEach((c, i) => (binds[`c${i}`] = changes[c]));
     ks.forEach((k, i) => (binds[`k${i}`] = key[k]));
-    const stmt = `UPDATE ${dq(owner)}.${dq(t)} SET ${cs.map((c, i) => `${dq(c)} = :c${i}`).join(', ')} WHERE ${ks.map((k, i) => `${dq(k)} = :k${i}`).join(' AND ')}`;
-    const r = await this.c.execute(stmt, binds as oracledb.BindParameters, { autoCommit: true });
+    const stmt = `UPDATE ${this.quoteTable(t, owner)} SET ${cs.map((c, i) => `${dq(c)} = :c${i}`).join(', ')} WHERE ${ks.map((k, i) => `${dq(k)} = :k${i}`).join(' AND ')}`;
+    const r = await (conn ?? this.c).execute(stmt, binds as oracledb.BindParameters, { autoCommit });
     return r.rowsAffected ?? 0;
   }
 }
@@ -221,7 +370,10 @@ export function tokenize(line: string): string[] {
     if (q) {
       if (ch === '\\' && i + 1 < line.length) {
         const n = line[++i];
-        cur += n === 'n' ? '\n' : n === 't' ? '\t' : n;
+        if (n === 'u') {
+          cur += String.fromCharCode(parseInt(line.slice(i + 1, i + 5), 16));
+          i += 4;
+        } else cur += ({ n: '\n', t: '\t', r: '\r', b: '\b', f: '\f' } as Record<string, string>)[n] ?? n;
       } else if (ch === q) q = null;
       else cur += ch;
     } else if (ch === '"' || ch === "'") {
@@ -249,11 +401,15 @@ const show = (v: unknown): unknown =>
   v === null || v === undefined ? null : typeof v === 'object' ? JSON.stringify(v) : v;
 
 export class RedisDriver implements Driver {
+  readonly atomicBatch = false;
   private client?: { sendCommand(a: string[]): Promise<unknown>; quit(): Promise<unknown> };
-  private db = -1;
   constructor(private readonly cfg: ConnectionConfig) {}
 
   async connect() {
+    this.client = await this.makeClient();
+    await this.select(this.cfg.database || '0');
+  }
+  private async makeClient(): Promise<NonNullable<RedisDriver['client']>> {
     const c = this.cfg;
     const client = createClient({
       RESP: 2,
@@ -264,14 +420,12 @@ export class RedisDriver implements Driver {
         port: c.port,
         connectTimeout: (c.connectTimeout ?? 10) * 1000,
         reconnectStrategy: false,
-        ...(c.ssl ? { tls: true, rejectUnauthorized: false } : {}),
+        ...(c.ssl ? { tls: true, rejectUnauthorized: verify(c), ...(c.tlsServerName ? { servername: c.tlsServerName } : {}) } : {}),
       } as never,
     });
     client.on('error', () => undefined);
     await client.connect();
-    this.client = client as unknown as RedisDriver['client'];
-    this.db = -1;
-    await this.select(c.database || '0');
+    return client as unknown as NonNullable<RedisDriver['client']>;
   }
   private get r() {
     if (!this.client) throw new Error('Not connected');
@@ -280,13 +434,11 @@ export class RedisDriver implements Driver {
   private send(args: string[]): Promise<Reply> {
     return this.r.sendCommand(args);
   }
-  private async select(db?: string) {
+  /** always sent: a SELECT the user typed earlier, or a reconnect, must not decide which database this statement uses */
+  private async select(db?: string, send: (a: string[]) => Promise<Reply> = (a) => this.send(a)) {
     const n = Number(db ?? 0);
     if (!Number.isInteger(n) || n < 0) throw new Error(`Invalid database index: ${db}`);
-    if (n !== this.db) {
-      await this.send(['SELECT', String(n)]);
-      this.db = n;
-    }
+    await send(['SELECT', String(n)]);
   }
   async close() {
     await this.client?.quit().catch(() => undefined);
@@ -381,16 +533,46 @@ export class RedisDriver implements Driver {
   quoteIdent(n: string) {
     return n;
   }
-  async editInfo(db: string, key: string) {
+  quoteTable(t: string) {
+    return t;
+  }
+  displayName(t: string) {
+    return t;
+  }
+  async editInfo(db: string, key: string): Promise<EditInfo> {
     await this.select(db);
     const type = String(await this.send(['TYPE', key]));
-    return type === 'string' ? ['key'] : type === 'hash' ? ['field'] : null;
+    if (type === 'string') return { keys: ['key'], columns: ['value'] };
+    if (type === 'hash') return { keys: ['field'], columns: ['value'] };
+    return { reason: type === 'none' ? 'This key no longer exists.' : `Only string keys and hash fields can be edited (this key is a ${type}).` };
   }
-  async updateRow(db: string, key: string, k: Record<string, unknown>, changes: Record<string, unknown>) {
-    await this.select(db);
+  async updateRows(db: string, key: string, items: RowUpdate[]) {
+    // a separate connection: a MULTI the user left open on the main one would swallow these commands
+    const w = await this.makeClient();
+    try {
+      const send = (a: string[]) => w.sendCommand(a) as Promise<Reply>;
+      await this.select(db, send);
+      await sequential(
+        items,
+        (i) => this.updateRow(db, key, i.key, i.changes, send),
+        (i, n) => `Key or field ${i + 1} was not found or has changed (${n} matched). It may have been deleted, renamed or changed to another type by someone else.`,
+      );
+    } finally {
+      await w.quit().catch(() => undefined);
+    }
+  }
+  async updateRow(db: string, key: string, k: Record<string, unknown>, changes: Record<string, unknown>, sender?: (a: string[]) => Promise<Reply>) {
+    const send = sender ?? ((a: string[]) => this.send(a));
+    if (!sender) await this.select(db);
+    if (changes.value === null || changes.value === undefined) throw new Error('Redis has no NULL. Delete the key or field instead.');
     const value = String(changes.value);
-    if ('field' in k) await this.send(['HSET', key, String(k.field), value]);
-    else await this.send(['SET', key, value, 'KEEPTTL']);
-    return 1;
+    const type = String(await send(['TYPE', key]));
+    if ('field' in k) {
+      if (type !== 'hash' || !Number(await send(['HEXISTS', key, String(k.field)]))) return 0;
+      await send(['HSET', key, String(k.field), value]);
+      return 1;
+    }
+    if (type !== 'string') return 0;
+    return (await send(['SET', key, value, 'XX', 'KEEPTTL'])) === null ? 0 : 1;
   }
 }
