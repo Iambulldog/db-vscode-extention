@@ -3,6 +3,7 @@ import { openConnectionForm } from './connectionForm';
 import { ConnectionStore } from './connectionStore';
 import { DriverPool } from './drivers';
 import { ResultBlock, showResults } from './resultView';
+import { checkForUpdates } from './updater';
 import { DbNode, DbTreeProvider } from './treeProvider';
 
 const QUERY_LANGS = ['sql', 'dbconnect-mongo'];
@@ -144,9 +145,13 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (!sqls.length) return;
       await runSql(target, sqls, 'Query Result');
     }),
+    vscode.commands.registerCommand('dbConnect.checkForUpdates', () => checkForUpdates(ctx, true)),
     { dispose: () => void pool.closeAll() },
   );
   updateStatus();
+  if (vscode.workspace.getConfiguration('dbConnect').get<boolean>('checkForUpdates', true)) {
+    void checkForUpdates(ctx, false);
+  }
 }
 
 /** Split on top-level semicolons, ignoring those in quotes and comments. */

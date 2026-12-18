@@ -11,7 +11,7 @@ VS Code extension: database client for MySQL, MariaDB, PostgreSQL and MongoDB, w
 ## Install
 Download `db-connect-*.vsix` from the Releases page, then:
 
-    code --install-extension db-connect-0.2.0.vsix
+    code --install-extension db-connect-0.3.0.vsix
 
 ## Build from source
     npm install
@@ -19,3 +19,8 @@ Download `db-connect-*.vsix` from the Releases page, then:
     npx @vscode/vsce package
 
 Press F5 in VS Code to debug.
+
+## Updates
+On startup the extension checks GitHub Releases and offers "Update now" when a newer `.vsix` exists
+(command: "DB Connect: Check for Updates"; disable with setting `dbConnect.checkForUpdates`).
+To publish an update: bump `version` in `package.json`, build the `.vsix`, and create a release whose tag is `vX.Y.Z` with the `.vsix` attached.

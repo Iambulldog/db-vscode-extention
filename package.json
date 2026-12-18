@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: manage connections, browse schemas and run SQL (MySQL, MariaDB, PostgreSQL, MongoDB, SSH tunnel)",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "local",
   "license": "MIT",
   "engines": {
@@ -12,7 +12,9 @@
     "Other"
   ],
   "main": "./out/extension.js",
-  "activationEvents": [],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -75,6 +77,10 @@
       {
         "command": "dbConnect.selectConnection",
         "title": "DB Connect: Select Active Connection"
+      },
+      {
+        "command": "dbConnect.checkForUpdates",
+        "title": "DB Connect: Check for Updates"
       }
     ],
     "languages": [
@@ -179,6 +185,11 @@
           "type": "number",
           "default": 100,
           "description": "Rows loaded when opening a table"
+        },
+        "dbConnect.checkForUpdates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check GitHub Releases for a new version when VS Code starts"
         }
       }
     }
