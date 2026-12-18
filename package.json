@@ -1,0 +1,206 @@
+{
+  "name": "db-connect",
+  "displayName": "DB Connect",
+  "description": "Database client for VS Code: manage connections, browse schemas and run SQL (MySQL, MariaDB, PostgreSQL, MongoDB, SSH tunnel)",
+  "version": "0.2.0",
+  "publisher": "local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "dbConnect",
+          "title": "Database",
+          "icon": "media/database.svg"
+        }
+      ]
+    },
+    "views": {
+      "dbConnect": [
+        {
+          "id": "dbConnect.connections",
+          "name": "Database"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "dbConnect.addConnection",
+        "title": "Add Connection",
+        "icon": "$(add)"
+      },
+      {
+        "command": "dbConnect.refreshAll",
+        "title": "Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "dbConnect.refresh",
+        "title": "Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "dbConnect.editConnection",
+        "title": "Edit Connection",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "dbConnect.deleteConnection",
+        "title": "Delete Connection",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "dbConnect.newQuery",
+        "title": "New Query",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "dbConnect.openTable",
+        "title": "Open Table Data",
+        "icon": "$(table)"
+      },
+      {
+        "command": "dbConnect.runQuery",
+        "title": "DB Connect: Run Query",
+        "icon": "$(play)"
+      },
+      {
+        "command": "dbConnect.selectConnection",
+        "title": "DB Connect: Select Active Connection"
+      }
+    ],
+    "languages": [
+      {
+        "id": "dbconnect-mongo",
+        "aliases": [
+          "MongoDB Query"
+        ],
+        "extensions": [
+          ".mongo"
+        ]
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "dbConnect.runQuery",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "editorLangId == sql || editorLangId == dbconnect-mongo"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "dbConnect.addConnection",
+          "when": "view == dbConnect.connections",
+          "group": "navigation@1"
+        },
+        {
+          "command": "dbConnect.refreshAll",
+          "when": "view == dbConnect.connections",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "dbConnect.refresh",
+          "when": "viewItem == connection",
+          "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.newQuery",
+          "when": "viewItem == connection || viewItem == database",
+          "group": "inline@2"
+        },
+        {
+          "command": "dbConnect.editConnection",
+          "when": "viewItem == connection",
+          "group": "inline@3"
+        },
+        {
+          "command": "dbConnect.deleteConnection",
+          "when": "viewItem == connection",
+          "group": "inline@4"
+        },
+        {
+          "command": "dbConnect.openTable",
+          "when": "viewItem == table",
+          "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.editConnection",
+          "when": "viewItem == connection",
+          "group": "1_edit"
+        },
+        {
+          "command": "dbConnect.deleteConnection",
+          "when": "viewItem == connection",
+          "group": "1_edit"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "dbConnect.runQuery",
+          "when": "editorLangId == sql || editorLangId == dbconnect-mongo",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "dbConnect.refresh",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.editConnection",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.deleteConnection",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.openTable",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "DB Connect",
+      "properties": {
+        "dbConnect.pageSize": {
+          "type": "number",
+          "default": 100,
+          "description": "Rows loaded when opening a table"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package",
+    "vscode:prepublish": "npm run compile"
+  },
+  "dependencies": {
+    "bson": "^7.4.0",
+    "mongodb": "^7.10.1",
+    "mysql2": "^3.11.0",
+    "pg": "^8.13.0",
+    "ssh2": "^1.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/pg": "^8.11.0",
+    "@types/ssh2": "^1.15.6",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.6.0"
+  }
+}
