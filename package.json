@@ -1,8 +1,8 @@
 {
   "name": "db-connect",
   "displayName": "DB Connect",
-  "description": "Database client for VS Code: manage connections, browse schemas and run SQL (MySQL, MariaDB, PostgreSQL, MongoDB, SSH tunnel)",
-  "version": "0.4.0",
+  "description": "Database client for VS Code: browse, query and edit MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with SSH tunnel and an Action Output log",
+  "version": "0.5.0",
   "publisher": "iambulldog",
   "license": "MIT",
   "engines": {
@@ -23,6 +23,13 @@
           "title": "Database",
           "icon": "media/database.svg"
         }
+      ],
+      "panel": [
+        {
+          "id": "dbConnectPanel",
+          "title": "Action Output",
+          "icon": "media/database.svg"
+        }
       ]
     },
     "views": {
@@ -30,6 +37,13 @@
         {
           "id": "dbConnect.connections",
           "name": "Database"
+        }
+      ],
+      "dbConnectPanel": [
+        {
+          "type": "webview",
+          "id": "dbConnect.actionOutput",
+          "name": "Action Output"
         }
       ]
     },
@@ -81,6 +95,11 @@
       {
         "command": "dbConnect.checkForUpdates",
         "title": "DB Connect: Check for Updates"
+      },
+      {
+        "command": "dbConnect.clearActionOutput",
+        "title": "DB Connect: Clear Action Output",
+        "icon": "$(clear-all)"
       }
     ],
     "languages": [
@@ -92,6 +111,15 @@
         "extensions": [
           ".mongo"
         ]
+      },
+      {
+        "id": "dbconnect-redis",
+        "aliases": [
+          "Redis Commands"
+        ],
+        "extensions": [
+          ".redis"
+        ]
       }
     ],
     "keybindings": [
@@ -99,7 +127,7 @@
         "command": "dbConnect.runQuery",
         "key": "ctrl+enter",
         "mac": "cmd+enter",
-        "when": "editorLangId == sql || editorLangId == dbconnect-mongo"
+        "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis"
       }
     ],
     "menus": {
@@ -113,6 +141,11 @@
           "command": "dbConnect.refreshAll",
           "when": "view == dbConnect.connections",
           "group": "navigation@2"
+        },
+        {
+          "command": "dbConnect.clearActionOutput",
+          "when": "view == dbConnect.actionOutput",
+          "group": "navigation"
         }
       ],
       "view/item/context": [
@@ -203,12 +236,17 @@
   "dependencies": {
     "bson": "^7.4.0",
     "mongodb": "^7.10.1",
+    "mssql": "^12.8.9",
     "mysql2": "^3.11.0",
+    "oracledb": "^26.1.0",
     "pg": "^8.13.0",
+    "redis": "^6.4.0",
     "ssh2": "^1.17.0"
   },
   "devDependencies": {
+    "@types/mssql": "^12.3.2",
     "@types/node": "^20.0.0",
+    "@types/oracledb": "^26.1.0",
     "@types/pg": "^8.11.0",
     "@types/ssh2": "^1.15.6",
     "@types/vscode": "^1.85.0",
@@ -227,13 +265,17 @@
     "url": "https://github.com/Iambulldog/db-vscode-extention/issues"
   },
   "keywords": [
+    "client",
     "database",
-    "sql",
-    "mysql",
     "mariadb",
-    "postgresql",
     "mongodb",
-    "ssh",
-    "client"
+    "mssql",
+    "mysql",
+    "oracle",
+    "postgresql",
+    "redis",
+    "sql",
+    "sqlserver",
+    "ssh"
   ]
 }

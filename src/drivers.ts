@@ -3,6 +3,7 @@ import { Client as PgClient } from 'pg';
 import { MongoClient } from 'mongodb';
 import { parseMongoStatement } from './mongoQuery';
 import { openTunnel, Tunnel } from './tunnel';
+import { MssqlDriver, OracleDriver, RedisDriver } from './moreDrivers';
 import { ColumnInfo, ConnectionConfig, QueryResult } from './types';
 
 export interface Driver {
@@ -16,6 +17,15 @@ export interface Driver {
   quoteIdent(name: string): string;
   /** statement that previews the first rows of a table / collection */
   previewQuery(table: string, limit: number): string;
+  /** key columns that identify one row, or null when the table cannot be edited safely */
+  editInfo(database: string, table: string): Promise<string[] | null>;
+  /** update one row identified by `key`; returns the number of rows changed */
+  updateRow(
+    database: string,
+    table: string,
+    key: Record<string, unknown>,
+    changes: Record<string, unknown>,
+  ): Promise<number>;
 }
 
 class MysqlDriver implements Driver {
@@ -96,6 +106,17 @@ class MysqlDriver implements Driver {
   }
   previewQuery(t: string, limit: number) {
     return `SELECT * FROM ${this.quoteIdent(t)} LIMIT ${limit}`;
+  }
+  async editInfo(db: string, t: string) {
+    const keys = (await this.columns(db, t)).filter((c) => c.key === 'PRI').map((c) => c.name);
+    return keys.length ? keys : null;
+  }
+  async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>) {
+    const ks = Object.keys(key);
+    const cs = Object.keys(changes);
+    const sql = `UPDATE ${this.quoteIdent(db)}.${this.quoteIdent(t)} SET ${cs.map((c) => this.quoteIdent(c) + ' = ?').join(', ')} WHERE ${ks.map((k) => this.quoteIdent(k) + ' = ?').join(' AND ')}`;
+    const [r] = await this.c.query(sql, [...cs.map((c) => changes[c]), ...ks.map((k) => key[k])]);
+    return (r as mysql.ResultSetHeader).affectedRows;
   }
   quoteIdent(n: string) {
     return '`' + n.replace(/`/g, '``') + '`';
@@ -192,6 +213,19 @@ class PostgresDriver implements Driver {
   }
   previewQuery(t: string, limit: number) {
     return `SELECT * FROM ${this.quoteIdent(t)} LIMIT ${limit}`;
+  }
+  async editInfo(db: string, t: string) {
+    const keys = (await this.columns(db, t)).filter((c) => c.key === 'PRI').map((c) => c.name);
+    return keys.length ? keys : null;
+  }
+  async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>) {
+    const c = await this.use(db);
+    const ks = Object.keys(key);
+    const cs = Object.keys(changes);
+    const q = (n: string) => '"' + n.replace(/"/g, '""') + '"';
+    const sql = `UPDATE ${this.quoteIdent(t)} SET ${cs.map((x, i) => `${q(x)} = $${i + 1}`).join(', ')} WHERE ${ks.map((x, i) => `${q(x)} = $${cs.length + i + 1}`).join(' AND ')}`;
+    const r = await c.query(sql, [...cs.map((x) => changes[x]), ...ks.map((x) => key[x])]);
+    return r.rowCount ?? 0;
   }
   quoteIdent(n: string) {
     return n
@@ -337,6 +371,13 @@ class MongoDriver implements Driver {
   previewQuery(t: string, limit: number) {
     return `db.getCollection(${JSON.stringify(t)}).find({}).limit(${limit})`;
   }
+  async editInfo() {
+    return ['_id'];
+  }
+  async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>) {
+    const r = await this.c.db(db).collection(t).updateOne({ _id: key._id as never }, { $set: changes });
+    return r.matchedCount;
+  }
   quoteIdent(n: string) {
     return n;
   }
@@ -383,6 +424,8 @@ class TunneledDriver implements Driver {
   query(sql: string, db?: string) { return this.d.query(sql, db); }
   quoteIdent(n: string) { return this.plain.quoteIdent(n); }
   previewQuery(t: string, l: number) { return this.plain.previewQuery(t, l); }
+  editInfo(db: string, t: string) { return this.d.editInfo(db, t); }
+  updateRow(db: string, t: string, k: Record<string, unknown>, c: Record<string, unknown>) { return this.d.updateRow(db, t, k, c); }
 }
 
 function createPlainDriver(cfg: ConnectionConfig): Driver {
@@ -391,6 +434,12 @@ function createPlainDriver(cfg: ConnectionConfig): Driver {
       return new PostgresDriver(cfg);
     case 'mongodb':
       return new MongoDriver(cfg);
+    case 'sqlserver':
+      return new MssqlDriver(cfg);
+    case 'oracle':
+      return new OracleDriver(cfg);
+    case 'redis':
+      return new RedisDriver(cfg);
     default:
       return new MysqlDriver(cfg);
   }
@@ -422,6 +471,10 @@ export class DriverPool {
     const p = this.drivers.get(id);
     this.drivers.delete(id);
     if (p) await (await p.catch(() => undefined))?.close();
+  }
+
+  has(id: string) {
+    return this.drivers.has(id);
   }
 
   async closeAll() {

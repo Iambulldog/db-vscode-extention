@@ -240,6 +240,8 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     b.classList.add('active');
     type = b.dataset.type;
     if (!$('port').value || $('port').value === prevDefault) $('port').value = b.dataset.port;
+    const hints = { oracle: 'Service name, e.g. XEPDB1 (required)', redis: 'Database index, e.g. 0', sqlserver: 'All databases' };
+    $('database').placeholder = hints[type] || 'All databases';
   }));
   ['password', 'sshPassword', 'sshPassphrase'].forEach((id) => {
     const input = $(id);

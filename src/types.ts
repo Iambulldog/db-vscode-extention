@@ -1,4 +1,4 @@
-export type DbType = 'mysql' | 'mariadb' | 'postgres' | 'mongodb';
+export type DbType = 'mysql' | 'mariadb' | 'postgres' | 'mongodb' | 'sqlserver' | 'oracle' | 'redis';
 
 export interface SshConfig {
   enabled: boolean;
@@ -49,6 +49,9 @@ export const DEFAULT_PORTS: Record<DbType, number> = {
   mariadb: 3306,
   postgres: 5432,
   mongodb: 27017,
+  sqlserver: 1433,
+  oracle: 1521,
+  redis: 6379,
 };
 
 export const TYPE_LABELS: Record<DbType, string> = {
@@ -56,4 +59,7 @@ export const TYPE_LABELS: Record<DbType, string> = {
   mariadb: 'MariaDB',
   postgres: 'PostgreSQL',
   mongodb: 'MongoDB',
+  sqlserver: 'SQL Server',
+  oracle: 'Oracle',
+  redis: 'Redis',
 };
