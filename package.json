@@ -2,8 +2,8 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: manage connections, browse schemas and run SQL (MySQL, MariaDB, PostgreSQL, MongoDB, SSH tunnel)",
-  "version": "0.3.5",
-  "publisher": "local",
+  "version": "0.4.0",
+  "publisher": "iambulldog",
   "license": "MIT",
   "engines": {
     "vscode": "^1.85.0"
@@ -217,5 +217,23 @@
   "icon": "media/icon.png",
   "extensionKind": [
     "workspace"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Iambulldog/db-vscode-extention.git"
+  },
+  "homepage": "https://github.com/Iambulldog/db-vscode-extention",
+  "bugs": {
+    "url": "https://github.com/Iambulldog/db-vscode-extention/issues"
+  },
+  "keywords": [
+    "database",
+    "sql",
+    "mysql",
+    "mariadb",
+    "postgresql",
+    "mongodb",
+    "ssh",
+    "client"
   ]
 }
