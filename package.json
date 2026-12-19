@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: browse, query and edit MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with SSH tunnel and an Action Output log",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "publisher": "iambulldog",
   "license": "MIT",
   "engines": {

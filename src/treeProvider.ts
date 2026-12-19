@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { actionLog } from './actionLog';
 import { ConnectionStore } from './connectionStore';
+import { DeadlineError, withDeadline } from './batch';
 import { Driver, DriverPool } from './drivers';
 import { PgNode, pgChildren } from './pgTree';
 import { groupKeys } from './redisKeys';
@@ -27,6 +28,9 @@ export interface DbNode {
 
 /** Say that a list is empty, so it does not look like something failed. */
 const orEmpty = (nodes: DbNode[]): DbNode[] => (nodes.length ? nodes : [{ kind: 'empty', label: '', detail: 'Nothing here' }]);
+
+/** how long a list may take before the sidebar says that nothing came */
+const LIST_MS = 45_000;
 
 const DRAG = 'application/vnd.code.tree.dbconnect.connections';
 
@@ -148,49 +152,54 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode>, vscode.T
     const cfg = await this.store.getWithPassword(n.connectionId);
     if (!cfg) return [];
     try {
-      const driver = await this.pool.get(cfg);
-      switch (n.kind) {
-        case 'connection': {
-          if (!this.connected.has(cfg.id)) {
-            this.connected.add(cfg.id);
-            this.versions.set(cfg.id, await driver.version());
-            setTimeout(() => this.refresh(n), 0);
-          }
-          // Oracle: the Database field is a service name, not a schema, so schemas are always listed
-          const dbs = cfg.database && cfg.type !== 'oracle' ? [cfg.database] : await driver.databases();
-          if (cfg.type === 'postgres') return [{ kind: 'databases', connectionId: cfg.id, names: dbs, label: `Databases (${dbs.length})` }];
-          return this.databaseNodes(cfg.id, dbs);
-        }
-        case 'databases':
-          return this.databaseNodes(cfg.id, n.names ?? []);
-        case 'pg':
-          return await this.pgNodes(driver, n);
-        case 'database':
-          if (cfg.type === 'postgres') return await this.pgNodes(driver, n);
-          if (cfg.type === 'redis') return this.keyNodes(n, await driver.tables(n.database!), '');
-          return orEmpty((await driver.tables(n.database!)).map((t) => ({
-            kind: 'table',
-            connectionId: cfg.id,
-            database: n.database,
-            table: t,
-            label: driver.displayName(t),
-          })));
-        case 'table':
-          if (cfg.type === 'postgres') return await this.pgNodes(driver, n);
-          return (await driver.columns(n.database!, n.table!)).map((c) => ({
-            kind: 'column',
-            connectionId: cfg.id,
-            label: c.name,
-            detail: `${c.type}${c.nullable ? '' : ' NOT NULL'}${c.key ? ' ' + c.key : ''}`,
-          }));
-      }
+      return await withDeadline(LIST_MS, this.load(cfg, n));
     } catch (err) {
       // 25P02: the line is fine, the user's own transaction failed and waits for ROLLBACK; closing would throw it away
       if (n.kind === 'connection' && (err as { code?: string }).code !== '25P02') {
         this.connected.delete(cfg.id);
-        await this.pool.close(cfg.id, true);
+        await this.pool.drop(cfg.id);
       }
-      return [{ kind: 'error', label: actionLog.mask((err as Error).message) }];
+      const late = err instanceof DeadlineError ? ' Press Refresh to try again.' : '';
+      return [{ kind: 'error', label: actionLog.mask((err as Error).message) + late }];
+    }
+  }
+
+  private async load(cfg: ConnectionConfig, n: DbNode): Promise<DbNode[]> {
+    const driver = await this.pool.browse(cfg);
+    switch (n.kind) {
+      case 'connection': {
+        if (!this.connected.has(cfg.id)) {
+          this.connected.add(cfg.id);
+          this.versions.set(cfg.id, await driver.version());
+          setTimeout(() => this.refresh(n), 0);
+        }
+        // Oracle: the Database field is a service name, not a schema, so schemas are always listed
+        const dbs = cfg.database && cfg.type !== 'oracle' ? [cfg.database] : await driver.databases();
+        if (cfg.type === 'postgres') return [{ kind: 'databases', connectionId: cfg.id, names: dbs, label: `Databases (${dbs.length})` }];
+        return this.databaseNodes(cfg.id, dbs);
+      }
+      case 'databases':
+        return this.databaseNodes(cfg.id, n.names ?? []);
+      case 'pg':
+        return await this.pgNodes(driver, n);
+      case 'database':
+        if (cfg.type === 'postgres') return await this.pgNodes(driver, n);
+        if (cfg.type === 'redis') return this.keyNodes(n, await driver.tables(n.database!), '');
+        return orEmpty((await driver.tables(n.database!)).map((t) => ({
+          kind: 'table',
+          connectionId: cfg.id,
+          database: n.database,
+          table: t,
+          label: driver.displayName(t),
+        })));
+      case 'table':
+        if (cfg.type === 'postgres') return await this.pgNodes(driver, n);
+        return (await driver.columns(n.database!, n.table!)).map((c) => ({
+          kind: 'column',
+          connectionId: cfg.id,
+          label: c.name,
+          detail: `${c.type}${c.nullable ? '' : ' NOT NULL'}${c.key ? ' ' + c.key : ''}`,
+        }));
     }
     return [];
   }

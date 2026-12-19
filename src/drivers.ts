@@ -22,6 +22,10 @@ export { BatchError, EditInfo, RowUpdate };
 export const verifyCert = (c: ConnectionConfig) => c.sslAllowSelfSigned === false;
 const isLoopback = (h: string) => ['127.0.0.1', 'localhost', '::1'].includes(h);
 
+const CLOSE_MS = 2000;
+/** an idle connection that does not answer a short question in this time is taken as broken */
+const ALIVE_MS = 10_000;
+
 /** One press of Run. */
 export interface Run {
   stopped: boolean;
@@ -43,6 +47,8 @@ export interface Driver {
   query(sql: string, database?: string, opts?: QueryOptions): Promise<QueryResult>;
   /** stop the statement of this run, also when it still waits for its turn */
   cancel?(run?: Run): Promise<void>;
+  /** what it is doing now: a query of the user, or a short read for the pages and the sidebar */
+  load?(): 'run' | 'read' | undefined;
   /** one identifier (column, schema, database) */
   quoteIdent(name: string): string;
   /** a table as listed by tables(), with its schema, safe to put in a statement */
@@ -110,6 +116,7 @@ class MysqlDriver implements Driver {
       password: this.cfg.password,
       database: this.cfg.database || undefined,
       connectTimeout: (this.cfg.connectTimeout ?? 10) * 1000,
+      keepAliveInitialDelay: 30_000,
       ssl: this.cfg.ssl ? ({ rejectUnauthorized: verify, verifyIdentity: verify } as never) : undefined,
       multipleStatements: false,
       // password exchange without TLS is only allowed to this computer
@@ -128,8 +135,10 @@ class MysqlDriver implements Driver {
     return this.conn;
   }
   async close() {
-    await this.conn?.end().catch(() => undefined);
+    const c = this.conn;
     this.conn = undefined;
+    // a line that went silent never answers the goodbye
+    if (c) await withDeadline(CLOSE_MS, c.end()).catch(() => c.destroy());
   }
   async version() {
     const [rows] = await this.c.query<mysql.RowDataPacket[]>('SELECT VERSION() AS v');
@@ -308,6 +317,8 @@ class PostgresDriver implements Driver {
       password: this.cfg.password,
       database: database || this.cfg.database || 'postgres',
       connectionTimeoutMillis: (this.cfg.connectTimeout ?? 10) * 1000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 30_000,
       ssl: this.cfg.ssl ? { rejectUnauthorized: verifyCert(this.cfg), servername: this.cfg.tlsServerName } : undefined,
       // date, timestamp, timestamptz stay text: no day shift, no lost microseconds
       types: { getTypeParser: ((oid: number, fmt: 'text') => [1082, 1114, 1184].includes(oid) ? (v: string) => v : pgTypes.getTypeParser(oid, fmt)) as never },
@@ -353,7 +364,7 @@ class PostgresDriver implements Driver {
       for (const [name, c] of this.clients) if ((this.status.get(c) ?? 'I') !== 'I') this.lost.add(name);
     } else this.lost.clear();
     this.clients.clear();
-    await Promise.all(all.map((c) => c.end().catch(() => undefined)));
+    await Promise.all(all.map((c) => withDeadline(CLOSE_MS, c.end()).catch(() => (c as unknown as { connection: { stream: net.Socket } }).connection.stream.destroy())));
   }
   async version() {
     const c = await this.use();
@@ -803,9 +814,12 @@ function createPlainDriver(cfg: ConnectionConfig): Driver {
 function serialize(d: Driver): Driver {
   let tail: Promise<unknown> = Promise.resolve();
   let now: Run | undefined;
+  let runs = 0;
+  let reads = 0;
   const queued = new Set(['version', 'databases', 'tables', 'columns', 'query', 'editInfo', 'updateRow', 'updateRows', 'deleteRows']);
   return new Proxy(d, {
     get(target, prop) {
+      if (prop === 'load') return () => (runs ? 'run' : reads ? 'read' : undefined);
       const v = Reflect.get(target, prop, target);
       if (typeof v !== 'function') return v;
       if (prop === 'cancel') {
@@ -818,6 +832,8 @@ function serialize(d: Driver): Driver {
       if (!queued.has(String(prop))) return v.bind(target);
       return (...args: unknown[]) => {
         const mine = prop === 'query' ? (args[2] as QueryOptions | undefined)?.run : undefined;
+        if (mine) runs++;
+        else if (prop !== 'version') reads++;
         const run = tail.then(async () => {
           if (mine?.stopped) throw new Error('Stopped by you.');
           now = mine;
@@ -827,7 +843,10 @@ function serialize(d: Driver): Driver {
             now = undefined;
           }
         });
-        tail = run.catch(() => undefined);
+        tail = run.catch(() => undefined).then(() => {
+          if (mine) runs--;
+          else if (prop !== 'version') reads--;
+        });
         return run;
       };
     },
@@ -853,6 +872,8 @@ export function tlsHint(cfg: ConnectionConfig, e: unknown): Error {
   return err;
 }
 
+const SIDE = '#sidebar';
+
 /** Keeps one open driver per connection id. */
 export class DriverPool {
   private drivers = new Map<string, Promise<Driver>>();
@@ -864,7 +885,12 @@ export class DriverPool {
     const old = this.drivers.get(cfg.id);
     // a connection the server closed must be replaced, not reused
     // 25P02: the connection is fine, the user's transaction has failed and waits for ROLLBACK. Replacing it would run the next statement outside the transaction
-    if (old && !(await old.then((d) => d.version()).then(() => true, (e) => (e as { code?: string }).code === '25P02')) && this.drivers.get(cfg.id) === old) await this.close(cfg.id, true);
+    const alive = (d: Driver) => {
+      const load = d.load?.();
+      // its query shows soon enough whether the line works; asking now would only wait for it
+      return load === 'run' ? Promise.resolve('') : withDeadline(load ? 3 * ALIVE_MS : ALIVE_MS, d.version());
+    };
+    if (old && !(await old.then(alive).then(() => true, (e) => (e as { code?: string }).code === '25P02')) && this.drivers.get(cfg.id) === old) await this.close(cfg.id, true);
     let p = this.drivers.get(cfg.id);
     if (!p) {
       p = (async () => {
@@ -883,7 +909,24 @@ export class DriverPool {
     return p;
   }
 
+  private async busy(id: string) {
+    return (await this.drivers.get(id)?.catch(() => undefined))?.load?.() === 'run';
+  }
+
+  /** For the sidebar: while a query of the user runs, a second connection, so that the lists do not wait for it. */
+  async browse(cfg: ConnectionConfig): Promise<Driver> {
+    if (await this.busy(cfg.id)) return this.get({ ...cfg, id: cfg.id + SIDE });
+    if (this.drivers.has(cfg.id + SIDE)) void this.close(cfg.id + SIDE);
+    return this.get(cfg);
+  }
+
+  /** The sidebar could not use its connection. A query of the user that runs on the other one goes on. */
+  async drop(id: string) {
+    await this.close((await this.busy(id)) ? id + SIDE : id, true);
+  }
+
   async close(id: string, keepLost = false) {
+    if (this.drivers.has(id + SIDE)) await this.close(id + SIDE);
     const p = this.drivers.get(id);
     this.drivers.delete(id);
     if (p) await (await p.catch(() => undefined))?.close(keepLost);

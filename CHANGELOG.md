@@ -2,6 +2,11 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.1] - 2026-12-19
+
+### Fixed
+- **The sidebar could stay empty** below a database without saying why: while a long query ran on the same connection, or after the connection broke without a sign, for example when the computer slept. The lists now use a second connection while a query runs, a silent connection is replaced after about 10 seconds, and a list that does not arrive shows a message.
+
 ## [0.7.0] - 2026-12-19
 
 ### Added
