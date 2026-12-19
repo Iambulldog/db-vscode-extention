@@ -106,7 +106,14 @@ for (const type of ['mysql', 'mariadb']) {
 
     await t.test('the right file is found, and large events and other databases are passed', async () => {
       await d.query('CREATE TABLE big (id INT PRIMARY KEY, v LONGTEXT)', db);
-      await d.query("INSERT INTO big VALUES (1, REPEAT('x', 20000000))", db);
+      // MariaDB takes 16 MB unless told otherwise, and a session keeps the limit it began with
+      const limit = (await d.query('SELECT @@GLOBAL.max_allowed_packet AS n')).rows[0].n;
+      await d.query('SET GLOBAL max_allowed_packet = 67108864');
+      try {
+        await (await open(t, type)).query("INSERT INTO big VALUES (1, REPEAT('x', 20000000))", db);
+      } finally {
+        await d.query(`SET GLOBAL max_allowed_packet = ${limit}`);
+      }
       for (let i = 0; i < 4; i++) { await d.query('FLUSH BINARY LOGS'); await d.query(`INSERT INTO b VALUES (${i})`, db); }
       const files = await logFiles(d);
       assert(files.length >= 5);
