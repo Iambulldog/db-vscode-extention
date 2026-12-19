@@ -110,7 +110,9 @@ for (const type of ['mysql', 'mariadb']) {
       const limit = (await d.query('SELECT @@GLOBAL.max_allowed_packet AS n')).rows[0].n;
       await d.query('SET GLOBAL max_allowed_packet = 67108864');
       try {
-        await (await open(t, type)).query("INSERT INTO big VALUES (1, REPEAT('x', 20000000))", db);
+        const w = await open(t, type);
+        await w.query("SET SESSION binlog_format = 'ROW'"); // MariaDB begins with MIXED
+        await w.query("INSERT INTO big VALUES (1, REPEAT('x', 20000000))", db);
       } finally {
         await d.query(`SET GLOBAL max_allowed_packet = ${limit}`);
       }
