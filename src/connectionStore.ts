@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { ConnectionConfig } from './types';
 
 const KEY = 'dbConnect.connections';
+const FOLDERS = 'dbConnect.folders';
 const secretKey = (id: string) => `dbConnect.password.${id}`;
 const sshPwKey = (id: string) => `dbConnect.sshPassword.${id}`;
 const sshPassKey = (id: string) => `dbConnect.sshPassphrase.${id}`;
@@ -52,6 +53,38 @@ export class ConnectionStore {
     }
     if (ssh?.password !== undefined) await this.ctx.secrets.store(sshPwKey(config.id), ssh.password);
     if (ssh?.passphrase !== undefined) await this.ctx.secrets.store(sshPassKey(config.id), ssh.passphrase);
+    this.emitter.fire();
+  }
+
+  /** Folder names: those made by hand, also when empty, and those that connections name. */
+  folders(): string[] {
+    const used = this.list().map((c) => c.group).filter((g): g is string => !!g);
+    return [...new Set([...this.ctx.globalState.get<string[]>(FOLDERS, []), ...used])].sort((a, b) => a.localeCompare(b));
+  }
+
+  async addFolder(name: string): Promise<void> {
+    await this.ctx.globalState.update(FOLDERS, [...new Set([...this.folders(), name])]);
+    this.emitter.fire();
+  }
+
+  /** Put a connection into a folder (undefined: none), before another connection or at the end. Passwords are not touched. */
+  async move(id: string, group: string | undefined, before?: string): Promise<void> {
+    const cfg = this.get(id);
+    if (!cfg || before === id) return;
+    const list = this.list().filter((c) => c.id !== id);
+    const at = before ? list.findIndex((c) => c.id === before) : -1;
+    list.splice(at < 0 ? list.length : at, 0, { ...cfg, group });
+    // the folder it leaves stays, even when it is empty now
+    await this.ctx.globalState.update(FOLDERS, this.folders());
+    await this.ctx.globalState.update(KEY, list);
+    this.emitter.fire();
+  }
+
+  /** Rename a folder, or remove it when `to` is undefined; its connections are kept. */
+  async changeFolder(from: string, to: string | undefined): Promise<void> {
+    const folders = this.folders().filter((f) => f !== from);
+    await this.ctx.globalState.update(FOLDERS, to ? [...new Set([...folders, to])] : folders);
+    await this.ctx.globalState.update(KEY, this.list().map((c) => (c.group === from ? { ...c, group: to } : c)));
     this.emitter.fire();
   }
 

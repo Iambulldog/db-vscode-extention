@@ -156,6 +156,23 @@
       {
         "command": "dbConnect.serverJobs",
         "title": "Server Jobs"
+      },
+      {
+        "command": "dbConnect.newFolder",
+        "title": "New Folder",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "dbConnect.renameFolder",
+        "title": "Rename Folder…"
+      },
+      {
+        "command": "dbConnect.deleteFolder",
+        "title": "Delete Folder"
+      },
+      {
+        "command": "dbConnect.moveToFolder",
+        "title": "Move to Folder…"
       }
     ],
     "languages": [
@@ -194,9 +211,14 @@
           "group": "navigation@1"
         },
         {
-          "command": "dbConnect.refreshAll",
+          "command": "dbConnect.newFolder",
           "when": "view == dbConnect.connections",
           "group": "navigation@2"
+        },
+        {
+          "command": "dbConnect.refreshAll",
+          "when": "view == dbConnect.connections",
+          "group": "navigation@3"
         },
         {
           "command": "dbConnect.clearActionOutput",
@@ -299,6 +321,31 @@
           "command": "dbConnect.serverJobs",
           "when": "viewItem == database",
           "group": "4_server@3"
+        },
+        {
+          "command": "dbConnect.addConnection",
+          "when": "view == dbConnect.connections && viewItem == group",
+          "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.addConnection",
+          "when": "view == dbConnect.connections && viewItem == group",
+          "group": "1_edit@1"
+        },
+        {
+          "command": "dbConnect.renameFolder",
+          "when": "viewItem == group",
+          "group": "1_edit@2"
+        },
+        {
+          "command": "dbConnect.deleteFolder",
+          "when": "viewItem == group",
+          "group": "1_edit@3"
+        },
+        {
+          "command": "dbConnect.moveToFolder",
+          "when": "viewItem == connection",
+          "group": "2_folder"
         }
       ],
       "editor/title": [
@@ -371,6 +418,22 @@
         },
         {
           "command": "dbConnect.serverJobs",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.newFolder",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.renameFolder",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.deleteFolder",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.moveToFolder",
           "when": "false"
         }
       ]

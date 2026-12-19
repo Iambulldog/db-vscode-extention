@@ -5,6 +5,7 @@ All notable changes to DB Connect are listed here. Versions follow [Semantic Ver
 ## [0.6.0] - Unreleased
 
 ### Added
+- **Folders** for connections in the sidebar: make, rename and delete them, and drag connections into them.
 - **Inspector** for databases and tables, with tabs.
 - **Table editor and schema editor** for MySQL and MariaDB, with a preview of the SQL.
 - **Statement box above a table**, with suggestions for columns, tables and keywords. A filter stays after you save rows.

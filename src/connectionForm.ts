@@ -11,8 +11,10 @@ export function openConnectionForm(
   store: ConnectionStore,
   existing?: ConnectionConfig,
   onSaved?: (cfg: ConnectionConfig) => void,
+  /** folder for a new connection */
+  group?: string,
 ) {
-  const key = existing?.id ?? 'new';
+  const key = existing?.id ?? `new:${group ?? ''}`;
   const open = panels.get(key);
   if (open) {
     open.reveal();
@@ -32,6 +34,7 @@ export function openConnectionForm(
   const initial = existing ?? {
     id: '',
     name: '',
+    group,
     type: 'mysql' as DbType,
     host: '127.0.0.1',
     port: 3306,
@@ -39,7 +42,7 @@ export function openConnectionForm(
     ssl: true, // encrypted and certificate-checked unless you choose otherwise
     sslAllowSelfSigned: false,
   };
-  panel.webview.html = html(nonce, panel.webview.cspSource, initial, !!existing);
+  panel.webview.html = html(nonce, panel.webview.cspSource, initial, !!existing, store.folders());
 
   const toConfig = async (data: FormData): Promise<ConnectionConfig> => {
     const id = existing?.id ?? crypto.randomUUID();
@@ -135,7 +138,7 @@ function esc(s: unknown) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>, editing: boolean) {
+function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>, editing: boolean, folders: string[]) {
   const ssh = c.ssh;
   const types = (Object.keys(TYPE_LABELS) as DbType[])
     .map(
@@ -184,7 +187,8 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
 
   <div class="row">
     <label for="name">Name</label><input type="text" id="name" value="${esc(c.name)}" placeholder="My server">
-    <label for="group">Group</label><input type="text" id="group" value="${esc(c.group)}" placeholder="Optional">
+    <label for="group">Folder</label><input type="text" id="group" list="folders" value="${esc(c.group)}" placeholder="Optional">
+    <datalist id="folders">${folders.map((f) => `<option value="${esc(f)}"></option>`).join('')}</datalist>
   </div>
 
   <div class="section">

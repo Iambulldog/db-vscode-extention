@@ -28,7 +28,11 @@ export interface DbNode {
 /** Say that a list is empty, so it does not look like something failed. */
 const orEmpty = (nodes: DbNode[]): DbNode[] => (nodes.length ? nodes : [{ kind: 'empty', label: '', detail: 'Nothing here' }]);
 
-export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
+const DRAG = 'application/vnd.code.tree.dbconnect.connections';
+
+export class DbTreeProvider implements vscode.TreeDataProvider<DbNode>, vscode.TreeDragAndDropController<DbNode> {
+  readonly dragMimeTypes = [DRAG];
+  readonly dropMimeTypes = [DRAG];
   private readonly emitter = new vscode.EventEmitter<DbNode | undefined>();
   readonly onDidChangeTreeData = this.emitter.event;
   private versions = new Map<string, string>();
@@ -43,6 +47,20 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
 
   refresh(node?: DbNode) {
     this.emitter.fire(node);
+  }
+
+  handleDrag(nodes: readonly DbNode[], data: vscode.DataTransfer) {
+    const ids = nodes.filter((n) => n.kind === 'connection').map((n) => n.connectionId);
+    if (ids.length) data.set(DRAG, new vscode.DataTransferItem(JSON.stringify(ids)));
+  }
+
+  /** On a folder: into it. On a connection, or something inside one: next to it. On the empty part: out of every folder. */
+  async handleDrop(target: DbNode | undefined, data: vscode.DataTransfer) {
+    const item = data.get(DRAG);
+    if (!item) return;
+    const beside = target?.connectionId;
+    const group = beside ? this.store.get(beside)?.group : target?.group;
+    for (const id of JSON.parse(await item.asString()) as string[]) await this.store.move(id, group, beside);
   }
 
   async reconnect(id: string) {
@@ -63,6 +81,8 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
       case 'group':
         item.iconPath = new vscode.ThemeIcon('folder');
         item.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
+        item.id = `group:${n.group}`;
+        item.description = String(this.store.list().filter((c) => c.group === n.group).length);
         break;
       case 'connection': {
         const cfg = this.store.get(n.connectionId!)!;
@@ -121,10 +141,7 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
   async getChildren(n?: DbNode): Promise<DbNode[]> {
     if (!n) return this.roots();
     if (n.kind === 'group') {
-      return this.store
-        .list()
-        .filter((c) => c.group === n.group)
-        .map((c) => this.connNode(c));
+      return orEmpty(this.store.list().filter((c) => c.group === n.group).map((c) => this.connNode(c)));
     }
     if (n.kind === 'keyGroup') return this.keyNodes(n, n.keys ?? [], n.prefix ?? '');
     if (!n.connectionId) return [];
@@ -207,9 +224,8 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
 
   private roots(): DbNode[] {
     const list = this.store.list();
-    const groups = [...new Set(list.map((c) => c.group).filter((g): g is string => !!g))].sort();
     return [
-      ...groups.map((g) => ({ kind: 'group' as const, group: g, label: g })),
+      ...this.store.folders().map((g) => ({ kind: 'group' as const, group: g, label: g })),
       ...list.filter((c) => !c.group).map((c) => this.connNode(c)),
     ];
   }

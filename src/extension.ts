@@ -582,13 +582,57 @@ export function activate(ctx: vscode.ExtensionContext) {
   const isMy = (t: ConnectionConfig['type']) => t === 'mysql' || t === 'mariadb';
 
   const nodeArg = (n?: DbNode) => n?.connectionId;
+  const askFolder = async (prompt: string, value?: string) =>
+    (await vscode.window.showInputBox({
+      prompt,
+      value,
+      validateInput: (v) => {
+        const name = v.trim();
+        if (!name) return 'Type a name.';
+        if (name.length > 60) return 'Use 60 characters at most.';
+        return name !== value && store.folders().includes(name) ? 'This folder already exists.' : undefined;
+      },
+    }))?.trim();
 
   ctx.subscriptions.push(
     status,
-    vscode.window.registerTreeDataProvider('dbConnect.connections', tree),
+    vscode.window.createTreeView('dbConnect.connections', { treeDataProvider: tree, dragAndDropController: tree }),
     vscode.window.onDidChangeActiveTextEditor(updateStatus),
 
-    vscode.commands.registerCommand('dbConnect.addConnection', () => openConnectionForm(store)),
+    vscode.commands.registerCommand('dbConnect.addConnection', (n?: DbNode) => openConnectionForm(store, undefined, undefined, n?.kind === 'group' ? n.group : undefined)),
+    vscode.commands.registerCommand('dbConnect.newFolder', async () => {
+      const name = await askFolder('Name of the new folder');
+      if (name) await store.addFolder(name);
+    }),
+    vscode.commands.registerCommand('dbConnect.renameFolder', async (n?: DbNode) => {
+      if (n?.kind !== 'group' || !n.group) return;
+      const name = await askFolder(`New name for "${n.group}"`, n.group);
+      if (name && name !== n.group) await store.changeFolder(n.group, name);
+    }),
+    vscode.commands.registerCommand('dbConnect.deleteFolder', async (n?: DbNode) => {
+      if (n?.kind !== 'group' || !n.group) return;
+      const inside = store.list().filter((c) => c.group === n.group).length;
+      if (inside) {
+        const detail = `The ${inside} connection(s) in it are kept and move out of the folder.`;
+        if ((await vscode.window.showWarningMessage(`Delete the folder "${n.group}"?`, { modal: true, detail }, 'Delete Folder')) !== 'Delete Folder') return;
+      }
+      await store.changeFolder(n.group, undefined);
+    }),
+    vscode.commands.registerCommand('dbConnect.moveToFolder', async (n?: DbNode) => {
+      const cfg = n?.connectionId ? store.get(n.connectionId) : undefined;
+      if (!cfg) return;
+      type Item = vscode.QuickPickItem & { to?: string; create?: boolean };
+      const items: Item[] = [
+        ...store.folders().filter((f) => f !== cfg.group).map((f): Item => ({ label: `$(folder) ${f}`, to: f })),
+        { label: '$(new-folder) New folder…', create: true },
+        ...(cfg.group ? [{ label: '$(close) No folder', description: `take it out of "${cfg.group}"` }] : []),
+      ];
+      const pick = await vscode.window.showQuickPick(items, { placeHolder: `Move "${cfg.name}" to` });
+      if (!pick) return;
+      const to = pick.create ? await askFolder('Name of the new folder') : pick.to;
+      if (pick.create && !to) return;
+      await store.move(cfg.id, to);
+    }),
     vscode.commands.registerCommand('dbConnect.refreshAll', async () => {
       await pool.closeAll();
       for (const c of store.list()) await tree.reconnect(c.id);
