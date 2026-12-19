@@ -20,15 +20,18 @@ Changing the **Server Type** tab in the connect form switches the default port a
 
 ## Features
 
-- **Sidebar tree:** Connection → Database → Table/Collection → Column. Primary-key columns show a key icon.
+- **Sidebar tree:** Connection → Database → Table/Collection → Column. Primary-key columns show a key icon. PostgreSQL shows Databases → Schemas → Tables, Views, Functions and more; Redis keys are grouped by `:`.
 - **Connect form:** Name, Group, Server Type, Host, Port, Username, Password, Database, Socket Path, Timeout, SSL, and an optional SSH tunnel. **Test Connection** checks the settings before you save.
 - **Secure passwords:** database and SSH passwords are stored in VS Code SecretStorage, never in settings. When editing, leave the password field empty to keep the saved one.
-- **Table preview:** click a table to see its first rows (default 100, change with `dbConnect.pageSize`).
+- **Table preview:** click a table to see its first rows (default 100, change with `dbConnect.pageSize`). Change the statement above the rows and press **Cmd/Ctrl+Enter** to filter or sort. Column names, tables and keywords are suggested while you type (**Tab** accepts, **Ctrl+Space** or **Alt+Space** asks). Rows stay editable on MySQL, MariaDB and PostgreSQL while the statement reads `SELECT *` from that table with only `WHERE`, `ORDER BY` or `LIMIT`.
 - **New Query:** open an SQL editor and press **Cmd+Enter** (Mac) or **Ctrl+Enter** (Windows/Linux). It runs the selected text, or the whole file if nothing is selected. Statements are split on `;`, skipping semicolons inside strings and comments. The splitter follows each database's rules, for example `GO` batches in SQL Server, `/` ends a PL/SQL block in Oracle, and `$$` bodies in PostgreSQL.
 - **Database choice before running:** if a query file has no database selected, the extension asks you to pick one first.
 - **Database changes inside a script:** a `USE other_db` (MySQL/MariaDB, SQL Server) or `SELECT n` (Redis) line changes the database for the rest of that run only. The next run starts from the database the window was opened with.
-- **Table Inspector** (ℹ icon on a table): shows columns, types, nullability, keys and the row count (SQL databases only).
-- **Alter Table (script)** (🔧 icon on a table): opens a new SQL file with example `ALTER TABLE` statements (add, rename and drop a column). Each statement is commented out: remove the leading `--` from the one you need, select it and press **Cmd+Enter**. Nothing runs until you do. SQL databases only. Table names containing `;`, `--`, `/*` or `*/` are refused.
+- **Inspector** (ℹ icon on a database or table): tabs with details, columns, indexes, triggers, views, routines, grants, foreign keys, partitions and DDL. All tabs on MySQL/MariaDB; no Events or DDL on PostgreSQL; a short version on SQL Server and Oracle. Row counts are estimates on MySQL and PostgreSQL, so large tables open quickly.
+- **Table and schema editor** (🔧 icon, MySQL/MariaDB): change columns, types, keys, defaults, order, comments and table options in a form. The `ALTER TABLE` statement is shown before you confirm it. A column that uses an option the form cannot keep is locked, and nothing runs if the table changed after you opened it. Foreign keys and indexes over several columns are not edited here.
+- **Alter Table script** (🔧 icon, PostgreSQL, SQL Server, Oracle): opens a new SQL file with commented example statements. Nothing runs until you remove the `--`, select the statement and press **Cmd+Enter**.
+- **Redis keys** (click a key, or ℹ on a database): browse keys as a tree, filter by name or type, add, edit, rename and delete keys and entries, and set a time limit. Deleting a group deletes the keys listed in it, after you confirm. Binary values are read-only.
+- **MongoDB documents** (click a collection): filter, sort and page through documents; add, edit, clone and delete them; update or delete everything that matches a filter; export to JSON. Further tabs run an aggregation, analyze the schema, and manage indexes and the validation rule. Number types (Int32, Long, Double) are kept when you save.
 - **Copy Name** (right-click a table): copies the table name.
 - **Edit table data:** see [Editing rows](#editing-rows).
 - **Action Output** panel: see [Action Output](#action-output).

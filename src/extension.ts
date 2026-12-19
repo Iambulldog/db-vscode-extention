@@ -7,7 +7,12 @@ import { displayName } from './names';
 import { setHostTrust } from './tunnel';
 import { actionLog } from './actionLog';
 import { SENSITIVE_COLUMN } from './mask';
-import { CellEdit, EditContext, ResultBlock, showResults } from './resultView';
+import { CellEdit, ResultBlock, showResults } from './resultView';
+import { openMongoBrowser } from './mongoView';
+import { openRedisBrowser } from './redisView';
+import { Host, openInspector, openSchemaEditor, openTableEditor } from './structureView';
+import { Assist } from './suggest';
+import { readsWholeRows } from './tableQuery';
 import { checkForUpdates } from './updater';
 import { DbNode, DbTreeProvider } from './treeProvider';
 
@@ -43,6 +48,22 @@ interface QueryTarget {
   connectionId: string;
   database?: string;
 }
+
+/** A table opened from the tree: its result has a statement box and can be edited. */
+interface TableView {
+  table: string;
+  /** names offered while typing */
+  assist?: Assist;
+  /** text of the statement box when it is not the standard preview */
+  text?: string;
+  focus?: boolean;
+}
+
+/** Can a name be written without quotes on this server? */
+const PLAIN_NAME: Partial<Record<ConnectionConfig['type'], RegExp>> = {
+  mysql: /^[A-Za-z_]\w*$/, mariadb: /^[A-Za-z_]\w*$/, sqlserver: /^[A-Za-z_]\w*$/, postgres: /^[a-z_][a-z0-9_]*$/, oracle: /^[A-Z][A-Z0-9_]*$/,
+};
+const RESERVED = /^(add|all|alter|and|as|asc|between|by|case|change|char|check|column|condition|create|cross|current|database|date|default|delete|desc|describe|distinct|drop|else|end|exists|false|for|foreign|from|function|grant|group|groups|having|if|in|index|insert|int|interval|into|is|join|key|keys|left|level|like|limit|lock|match|mode|not|null|number|offset|on|option|or|order|outer|primary|procedure|range|rank|read|references|rename|repeat|replace|right|row|rows|schema|select|session|set|show|size|start|system|table|then|to|trigger|true|union|unique|update|usage|use|user|using|values|when|where|while|window|with|write)$/i;
 
 export function activate(ctx: vscode.ExtensionContext) {
   const store = new ConnectionStore(ctx);
@@ -167,7 +188,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     return m[4];
   };
 
-  const runSql = async (target: QueryTarget, sqls: string[], title: string, tableEdit?: { table: string }): Promise<ResultBlock[]> => {
+  const runSql = async (target: QueryTarget, sqls: string[], title: string, tableEdit?: TableView): Promise<ResultBlock[]> => {
     const cfg = await store.getWithPassword(target.connectionId);
     if (!cfg) return [];
     const blocks: ResultBlock[] = [];
@@ -177,12 +198,13 @@ export function activate(ctx: vscode.ExtensionContext) {
       async () => {
         try {
           const driver = await getDriver(cfg);
+          const standard = tableEdit && target.database !== undefined ? driver.previewQuery(tableEdit.table, pageSize(), target.database) : undefined;
           // a USE or SELECT n holds until the end of this run; the next run starts from the document's own database again
           let current = target.database;
           for (const sql of sqls) {
             const t0 = Date.now();
             try {
-              const block: ResultBlock = { sql, result: await driver.query(sql, current, tableEdit ? { preview: true } : undefined) };
+              const block: ResultBlock = { sql, result: await driver.query(sql, current, sql === standard ? { preview: true } : undefined) };
               blocks.push(block);
               actionLog.log(sql, summary(block.result!), Date.now() - t0);
               if (block.result?.notice) {
@@ -201,8 +223,16 @@ export function activate(ctx: vscode.ExtensionContext) {
             const name = driver.displayName(tableEdit.table);
             let reason: string | undefined;
             try {
-              const info = await driver.editInfo(target.database, tableEdit.table);
-              if ('reason' in info) reason = info.reason;
+              const my = cfg.type === 'mysql' || cfg.type === 'mariadb';
+              const wholeRows =
+                blocks.length === 1 &&
+                (sqls[0] === standard ||
+                  ((my || cfg.type === 'postgres') && readsWholeRows(sqls[0], driver.quoteTable(tableEdit.table, target.database), my)));
+              const info = wholeRows
+                ? await driver.editInfo(target.database, tableEdit.table)
+                : { reason: 'Rows can be edited only when the statement reads all columns (SELECT *) of this table, with WHERE, ORDER BY or LIMIT.' };
+              if (!blocks[0].result.columns.length) reason = undefined;
+              else if ('reason' in info) reason = info.reason;
               else if (!info.keys.every((k) => blocks[0].result!.columns.includes(k))) reason = 'The key column is missing from this result.';
               else blocks[0].edit = { keys: info.keys, columns: info.columns, locked: info.locked };
             } catch (e) {
@@ -222,10 +252,23 @@ export function activate(ctx: vscode.ExtensionContext) {
         }
       },
     );
-    const onApply = tableEdit
-      ? (bi: number, edits: CellEdit[]) => applyEdits(target, tableEdit.table, title, blocks, bi, edits)
-      : undefined;
-    showResults(title, blocks, onApply);
+    if (!tableEdit) {
+      showResults(title, blocks);
+      return blocks;
+    }
+    const onApply = (bi: number, edits: CellEdit[]) => applyEdits(target, tableEdit, sqls, title, blocks, bi, edits);
+    const text = tableEdit.text ?? sqls.join(';\n');
+    // a Redis key is shown with a helper, not a statement the user could change
+    const box = cfg.type === 'redis' ? undefined : {
+      sql: text,
+      focus: tableEdit.focus,
+      assist: tableEdit.assist ?? { columns: [], tables: [], mongo: cfg.type === 'mongodb' },
+      run: async (sql: string) => {
+        const list = splitSql(sql, cfg.type);
+        if (list.length) await runSql(target, list, title, { ...tableEdit, text: sql, focus: true });
+      },
+    };
+    showResults(title, blocks, onApply, box);
     return blocks;
   };
 
@@ -238,12 +281,15 @@ export function activate(ctx: vscode.ExtensionContext) {
 
   const applyEdits = async (
     target: QueryTarget,
-    table: string,
+    view: TableView,
+    /** what filled the grid; run again after saving, so a filter stays */
+    sqls: string[],
     title: string,
     blocks: ResultBlock[],
     bi: number,
     edits: CellEdit[],
   ): Promise<CellEdit[] | void> => {
+    const table = view.table;
     const block = blocks[bi];
     const res = block?.result;
     const ed = block?.edit;
@@ -338,7 +384,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       actionLog.log(`Saved ${items.length} row(s) of ${name}`, driver.atomicBatch ? 'Committed as one transaction' : 'Done', Date.now() - t0);
       vscode.window.showInformationMessage(`${items.length} row(s) updated in "${name}".`);
       // show what is really stored
-      const shown = await runSql(target, [driver.previewQuery(table, pageSize(), target.database)], title, { table });
+      const shown = await runSql(target, sqls, title, view);
       const bad = shown.find((b) => b.error);
       if (bad) {
         // the save worked; only showing the table again failed
@@ -351,7 +397,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       // the answer to COMMIT never arrived: it may or may not be stored, so never say "not saved"
       actionLog.log(`Save of ${name}: result unknown`, failure, Date.now() - t0, false);
       vscode.window.showWarningMessage(`${failure} Open the table again and check the rows before you edit them again.`);
-      void runSql(target, [driver.previewQuery(table, pageSize(), target.database)], title, { table });
+      void runSql(target, sqls, title, view);
       return [];
     }
     actionLog.log(`Save failed for ${name}`, failure + (driver.atomicBatch ? ' Nothing was saved (rolled back).' : ''), Date.now() - t0, false);
@@ -371,6 +417,37 @@ export function activate(ctx: vscode.ExtensionContext) {
     );
     return committed;
   };
+
+  /** columns and tables to suggest while typing; only a help, so a failure is not shown */
+  const loadAssist = async (cfg: ConnectionConfig, database: string, table: string): Promise<Assist> => {
+    const out: Assist = { columns: [], tables: [], mongo: cfg.type === 'mongodb' };
+    if (cfg.type === 'redis') return out;
+    try {
+      const driver = await getDriver(cfg);
+      const name = (n: string) => (PLAIN_NAME[cfg.type]?.test(n) && !RESERVED.test(n) ? n : driver.quoteIdent(n));
+      out.columns = (await driver.columns(database, table)).map((c) => ({ name: c.name, type: c.type, insert: name(c.name) }));
+      out.tables = (await driver.tables(database)).slice(0, 3000).map((t) => ({ name: driver.displayName(t), insert: /^(mysql|mariadb)$/.test(cfg.type) ? name(t) : driver.quoteTable(t, database) }));
+    } catch (e) {
+      actionLog.log(`Suggestions for ${displayName(table)}`, (e as Error).message, 0, false);
+    }
+    return out;
+  };
+
+  const host: Host = {
+    open: async (id) => {
+      const cfg = await store.getWithPassword(id);
+      if (!cfg) throw new Error('This connection was deleted.');
+      return { cfg, driver: await getDriver(cfg) };
+    },
+    changed: () => tree.refresh(),
+    script: async (connectionId, database, sql) => {
+      const doc = await vscode.workspace.openTextDocument({ language: 'sql', content: sql });
+      targets.set(doc.uri.toString(), { connectionId, database });
+      await vscode.window.showTextDocument(doc);
+      updateStatus();
+    },
+  };
+  const isMy = (t: ConnectionConfig['type']) => t === 'mysql' || t === 'mariadb';
 
   const nodeArg = (n?: DbNode) => n?.connectionId;
 
@@ -428,13 +505,18 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (!n?.connectionId || !n.table) return;
       const cfg = await store.getWithPassword(n.connectionId);
       if (!cfg) return;
+      if (cfg.type === 'redis') return openRedisBrowser(host, cfg, n.database ?? '0', n.table);
+      if (cfg.type === 'mongodb' && n.database !== undefined) return openMongoBrowser(host, cfg, n.database, n.table);
       const driver = await getDriver(cfg).catch(() => {
         vscode.window.showErrorMessage('Could not connect. See Action Output for details.');
         return undefined;
       });
       if (!driver) return;
       const sql = driver.previewQuery(n.table, pageSize(), n.database);
-      await runSql({ connectionId: n.connectionId, database: n.database }, [sql], driver.displayName(n.table), { table: n.table });
+      await runSql({ connectionId: n.connectionId, database: n.database }, [sql], driver.displayName(n.table), {
+        table: n.table,
+        assist: await loadAssist(cfg, n.database ?? '', n.table),
+      });
     }),
     vscode.commands.registerCommand('dbConnect.copyName', async (n?: DbNode) => {
       if (!n?.table) return;
@@ -442,40 +524,46 @@ export function activate(ctx: vscode.ExtensionContext) {
       const readable = cfg && (cfg.type === 'postgres' || cfg.type === 'sqlserver') ? displayName(n.table) : n.table;
       await vscode.env.clipboard.writeText(readable);
     }),
-    vscode.commands.registerCommand('dbConnect.tableInfo', async (n?: DbNode) => {
-      if (!n?.connectionId || !n.table) return;
-      const cfg = await store.getWithPassword(n.connectionId);
-      if (!cfg) return;
+    vscode.commands.registerCommand('dbConnect.tableInfo', (n?: DbNode) => {
+      const cfg = n?.connectionId ? store.get(n.connectionId) : undefined;
+      if (!cfg || !n?.table) return;
+      if (cfg.type === 'redis') return openRedisBrowser(host, cfg, n.database ?? '0', n.table);
+      if (cfg.type === 'mongodb' && n.database !== undefined) return openMongoBrowser(host, cfg, n.database, n.table, 'Schema');
+      const name = cfg.type === 'postgres' || cfg.type === 'sqlserver' ? displayName(n.table) : n.table;
+      openInspector(host, cfg, { connectionId: cfg.id, database: n.database ?? '', table: n.table }, n.database ? `${n.database}.${name}` : name);
+    }),
+    vscode.commands.registerCommand('dbConnect.openRoutine', async (n?: DbNode) => {
+      const oid = n?.pg?.oid;
+      if (!n?.connectionId || n.database === undefined || !oid || !/^\d+$/.test(oid)) return;
       try {
-        const driver = await getDriver(cfg);
-        const cols = await driver.columns(n.database ?? '', n.table);
-        const t0 = Date.now();
-        const name = driver.displayName(n.table);
-        const result: QueryResult = {
-          columns: ['Column', 'Type', 'Nullable', 'Key'],
-          rows: cols.map((c) => ({ Column: c.name, Type: c.type, Nullable: c.nullable ? 'YES' : 'NO', Key: c.key ?? '' })),
-          durationMs: 0,
-          sql: `Table Inspector: ${name}`,
-        } as QueryResult;
-        const blocks: ResultBlock[] = [{ sql: `Table Inspector: ${name}`, result }];
-        if (!['mongodb', 'redis'].includes(cfg.type)) {
-          try {
-            const cnt = await driver.query(`SELECT COUNT(*) AS total_rows FROM ${driver.quoteTable(n.table, n.database)}`, n.database, { preview: true });
-            blocks.push({ sql: 'Row count', result: cnt });
-          } catch { /* count is optional */ }
-        }
-        actionLog.log(`Inspect ${name}`, `${cols.length} column(s)`, Date.now() - t0);
-        showResults(`${name} (info)`, blocks);
+        const { driver } = await host.open(n.connectionId);
+        const r = await driver.query(`SELECT pg_get_functiondef(${oid}::oid) AS d`, n.database);
+        await host.script(n.connectionId, n.database, String(r.rows[0]?.d ?? '').trimEnd() + ';\n');
       } catch (e) {
-        actionLog.log(`Inspect ${n.table}`, (e as Error).message, 0, false);
-        vscode.window.showErrorMessage('Could not read the table details. See Action Output.');
+        actionLog.log(`Open ${n.label}`, (e as Error).message, 0, false);
+        vscode.window.showErrorMessage('Could not read the source. See Action Output.');
       }
+    }),
+    vscode.commands.registerCommand('dbConnect.schemaInfo', (n?: DbNode) => {
+      const cfg = n?.connectionId ? store.get(n.connectionId) : undefined;
+      if (!cfg || n?.database === undefined) return;
+      if (cfg.type === 'redis') return openRedisBrowser(host, cfg, n.database ?? '0');
+      openInspector(host, cfg, { connectionId: cfg.id, database: n.database }, n.database);
+    }),
+    vscode.commands.registerCommand('dbConnect.alterSchema', (n?: DbNode) => {
+      const cfg = n?.connectionId ? store.get(n.connectionId) : undefined;
+      if (!cfg || n?.database === undefined) return;
+      if (cfg.type === 'redis') return openRedisBrowser(host, cfg, n.database ?? '0');
+      if (!isMy(cfg.type)) return void vscode.window.showInformationMessage('The schema editor is only available for MySQL and MariaDB.');
+      openSchemaEditor(host, cfg, { connectionId: cfg.id, database: n.database });
     }),
     vscode.commands.registerCommand('dbConnect.alterTable', async (n?: DbNode) => {
       if (!n?.connectionId || !n.table) return;
       const cfg = await store.getWithPassword(n.connectionId);
       if (!cfg) return;
-      if (cfg.type === 'mongodb' || cfg.type === 'redis') {
+      if (cfg.type === 'redis') return openRedisBrowser(host, cfg, n.database ?? '0', n.table);
+      if (cfg.type === 'mongodb' && n.database !== undefined) return openMongoBrowser(host, cfg, n.database, n.table, 'Validation');
+      if (cfg.type === 'mongodb') {
         vscode.window.showInformationMessage('Alter Table is only available for SQL databases.');
         return;
       }
@@ -484,6 +572,10 @@ export function activate(ctx: vscode.ExtensionContext) {
         return undefined;
       });
       if (!driver) return;
+      if (isMy(cfg.type) && n.database !== undefined) {
+        await openTableEditor(host, cfg, { connectionId: cfg.id, database: n.database, table: n.table });
+        return;
+      }
       const content = alterTemplate(driver, cfg.type, n.table, n.database);
       if (!content) {
         vscode.window.showErrorMessage('This table name has line breaks, control characters, a semicolon or a comment marker, so no template was made.');

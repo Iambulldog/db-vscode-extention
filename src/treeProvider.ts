@@ -1,10 +1,12 @@
 import * as vscode from 'vscode';
 import { actionLog } from './actionLog';
 import { ConnectionStore } from './connectionStore';
-import { DriverPool } from './drivers';
+import { Driver, DriverPool } from './drivers';
+import { PgNode, pgChildren } from './pgTree';
+import { groupKeys } from './redisKeys';
 import { ConnectionConfig, TYPE_LABELS } from './types';
 
-export type NodeKind = 'group' | 'connection' | 'database' | 'table' | 'column' | 'error';
+export type NodeKind = 'group' | 'connection' | 'database' | 'table' | 'keyGroup' | 'databases' | 'pg' | 'empty' | 'column' | 'error';
 
 export interface DbNode {
   kind: NodeKind;
@@ -12,9 +14,19 @@ export interface DbNode {
   group?: string;
   database?: string;
   table?: string;
+  /** Redis: the keys inside a group, and the part of the name before them */
+  keys?: string[];
+  prefix?: string;
+  /** PostgreSQL: place in the object tree */
+  pg?: PgNode;
+  /** databases listed under the Databases row */
+  names?: string[];
   label: string;
   detail?: string;
 }
+
+/** Say that a list is empty, so it does not look like something failed. */
+const orEmpty = (nodes: DbNode[]): DbNode[] => (nodes.length ? nodes : [{ kind: 'empty', label: '', detail: 'Nothing here' }]);
 
 export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
   private readonly emitter = new vscode.EventEmitter<DbNode | undefined>();
@@ -42,7 +54,7 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
 
   getTreeItem(n: DbNode): vscode.TreeItem {
     const collapsible =
-      n.kind === 'column' || n.kind === 'error'
+      n.kind === 'column' || n.kind === 'error' || n.kind === 'empty' || (n.kind === 'pg' && (n.pg!.kind === 'item' || n.pg!.kind === 'routine'))
         ? vscode.TreeItemCollapsibleState.None
         : vscode.TreeItemCollapsibleState.Collapsed;
     const item = new vscode.TreeItem(n.label, collapsible);
@@ -67,8 +79,27 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
       case 'database':
         item.iconPath = new vscode.ThemeIcon('symbol-namespace');
         break;
+      case 'databases':
+        item.iconPath = new vscode.ThemeIcon('server');
+        item.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
+        break;
+      case 'pg':
+        item.iconPath = new vscode.ThemeIcon(n.pg!.icon);
+        item.description = n.pg!.detail;
+        item.tooltip = n.pg!.detail ? `${n.label}\n${n.pg!.detail}` : n.label;
+        if (n.pg!.kind === 'routine') item.command = { command: 'dbConnect.openRoutine', title: 'Open Source', arguments: [n] };
+        break;
+      case 'empty':
+        item.description = n.detail;
+        break;
+      case 'keyGroup':
+        item.iconPath = new vscode.ThemeIcon('folder');
+        item.description = String(n.keys?.length ?? 0);
+        item.tooltip = n.prefix;
+        break;
       case 'table':
-        item.iconPath = new vscode.ThemeIcon('table');
+        item.iconPath = new vscode.ThemeIcon(n.pg?.icon ?? (n.keys ? 'key' : 'table'));
+        item.description = n.pg?.detail;
         item.command = {
           command: 'dbConnect.openTable',
           title: 'Open Table',
@@ -95,6 +126,7 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
         .filter((c) => c.group === n.group)
         .map((c) => this.connNode(c));
     }
+    if (n.kind === 'keyGroup') return this.keyNodes(n, n.keys ?? [], n.prefix ?? '');
     if (!n.connectionId) return [];
     const cfg = await this.store.getWithPassword(n.connectionId);
     if (!cfg) return [];
@@ -109,22 +141,25 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
           }
           // Oracle: the Database field is a service name, not a schema, so schemas are always listed
           const dbs = cfg.database && cfg.type !== 'oracle' ? [cfg.database] : await driver.databases();
-          return dbs.map((d) => ({
-            kind: 'database',
-            connectionId: cfg.id,
-            database: d,
-            label: d,
-          }));
+          if (cfg.type === 'postgres') return [{ kind: 'databases', connectionId: cfg.id, names: dbs, label: `Databases (${dbs.length})` }];
+          return this.databaseNodes(cfg.id, dbs);
         }
+        case 'databases':
+          return this.databaseNodes(cfg.id, n.names ?? []);
+        case 'pg':
+          return await this.pgNodes(driver, n);
         case 'database':
-          return (await driver.tables(n.database!)).map((t) => ({
+          if (cfg.type === 'postgres') return await this.pgNodes(driver, n);
+          if (cfg.type === 'redis') return this.keyNodes(n, await driver.tables(n.database!), '');
+          return orEmpty((await driver.tables(n.database!)).map((t) => ({
             kind: 'table',
             connectionId: cfg.id,
             database: n.database,
             table: t,
             label: driver.displayName(t),
-          }));
+          })));
         case 'table':
+          if (cfg.type === 'postgres') return await this.pgNodes(driver, n);
           return (await driver.columns(n.database!, n.table!)).map((c) => ({
             kind: 'column',
             connectionId: cfg.id,
@@ -141,6 +176,33 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode> {
       return [{ kind: 'error', label: actionLog.mask((err as Error).message) }];
     }
     return [];
+  }
+
+  private databaseNodes(connectionId: string, names: string[]): DbNode[] {
+    return names.map((d) => ({ kind: 'database', connectionId, database: d, label: d }));
+  }
+
+  private async pgNodes(driver: Driver, n: DbNode): Promise<DbNode[]> {
+    const here = n.kind === 'table' ? { kind: 'table' as const, label: n.label, icon: 'table', table: n.table } : n.pg;
+    const rows = await pgChildren(async (sql) => (await driver.query(sql, n.database)).rows, here);
+    return orEmpty(rows.map((pg) => ({
+      kind: pg.kind === 'table' ? 'table' : 'pg',
+      connectionId: n.connectionId,
+      database: n.database,
+      table: pg.kind === 'table' ? pg.table : undefined,
+      label: pg.label,
+      pg,
+    })));
+  }
+
+  /** Redis keys of one level: groups first, then the keys themselves */
+  private keyNodes(n: DbNode, keys: string[], prefix: string): DbNode[] {
+    const at = { connectionId: n.connectionId, database: n.database };
+    const level = groupKeys(keys, prefix);
+    return orEmpty([
+      ...level.groups.map((g) => ({ ...at, kind: 'keyGroup' as const, label: g.name || '(empty)', prefix: g.prefix, keys: keys.filter((k) => k.startsWith(g.prefix)) })),
+      ...level.keys.map((k) => ({ ...at, kind: 'table' as const, table: k, keys: [], label: k.slice(prefix.length) || '(empty)' })),
+    ]);
   }
 
   private roots(): DbNode[] {

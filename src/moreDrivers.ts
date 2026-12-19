@@ -4,6 +4,7 @@ import { createClient } from 'redis';
 import type { Driver } from './drivers';
 import { EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
 import { displayName, joinName, splitName } from './names';
+import { RedisSession } from './redisKeys';
 import { ColumnInfo, ConnectionConfig, QueryResult } from './types';
 
 const verify = (c: ConnectionConfig) => c.sslAllowSelfSigned === false;
@@ -426,6 +427,17 @@ export class RedisDriver implements Driver {
     client.on('error', () => undefined);
     await client.connect();
     return client as unknown as NonNullable<RedisDriver['client']>;
+  }
+  async redisSession(db: string): Promise<RedisSession> {
+    const c = await this.makeClient();
+    const send = (a: string[]) => c.sendCommand(a);
+    try {
+      await this.select(db, send);
+    } catch (e) {
+      await c.quit().catch(() => undefined);
+      throw e;
+    }
+    return { send, close: async () => void (await c.quit().catch(() => undefined)) };
   }
   private get r() {
     if (!this.client) throw new Error('Not connected');

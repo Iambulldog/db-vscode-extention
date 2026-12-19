@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: browse, query and edit MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with SSH tunnel and an Action Output log",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "publisher": "iambulldog",
   "license": "MIT",
   "engines": {
@@ -90,7 +90,17 @@
       },
       {
         "command": "dbConnect.alterTable",
-        "title": "Alter Table (script)",
+        "title": "Edit Table",
+        "icon": "$(wrench)"
+      },
+      {
+        "command": "dbConnect.schemaInfo",
+        "title": "Schema Inspector",
+        "icon": "$(info)"
+      },
+      {
+        "command": "dbConnect.alterSchema",
+        "title": "Edit Schema",
         "icon": "$(wrench)"
       },
       {
@@ -173,19 +183,29 @@
           "group": "inline@1"
         },
         {
+          "command": "dbConnect.schemaInfo",
+          "when": "viewItem == database",
+          "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.alterSchema",
+          "when": "viewItem == database",
+          "group": "inline@2"
+        },
+        {
           "command": "dbConnect.newQuery",
           "when": "viewItem == connection || viewItem == database",
-          "group": "inline@2"
+          "group": "inline@3"
         },
         {
           "command": "dbConnect.editConnection",
           "when": "viewItem == connection",
-          "group": "inline@3"
+          "group": "inline@4"
         },
         {
           "command": "dbConnect.deleteConnection",
           "when": "viewItem == connection",
-          "group": "inline@4"
+          "group": "inline@5"
         },
         {
           "command": "dbConnect.tableInfo",
@@ -238,10 +258,30 @@
           "command": "dbConnect.deleteConnection",
           "when": "false"
         },
-        { "command": "dbConnect.openTable", "when": "false" },
-        { "command": "dbConnect.tableInfo", "when": "false" },
-        { "command": "dbConnect.alterTable", "when": "false" },
-        { "command": "dbConnect.copyName", "when": "false" }
+        {
+          "command": "dbConnect.openTable",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.tableInfo",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.alterTable",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.copyName",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.schemaInfo",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.alterSchema",
+          "when": "false"
+        }
       ]
     },
     "configuration": {

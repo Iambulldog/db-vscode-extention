@@ -1,13 +1,15 @@
 import * as mysql from 'mysql2/promise';
 import { Client as PgClient, types as pgTypes } from 'pg';
-import { MongoClient } from 'mongodb';
+import { Db, MongoClient } from 'mongodb';
 import { parseMongoStatement } from './mongoQuery';
 import { openTunnel, Tunnel } from './tunnel';
 import { MssqlDriver, OracleDriver, RedisDriver } from './moreDrivers';
 import * as tls from 'tls';
 import * as net from 'net';
 import { BatchError, EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
-import { displayName, joinName, splitName } from './names';
+import { displayName, splitName } from './names';
+import { tableName } from './pgTree';
+import { RedisSession } from './redisKeys';
 import { ColumnInfo, ConnectionConfig, QueryResult, hostProblem } from './types';
 
 export { BatchError, EditInfo, RowUpdate };
@@ -47,6 +49,12 @@ export interface Driver {
     key: Record<string, unknown>,
     changes: Record<string, unknown>,
   ): Promise<number>;
+  /** change the structure with one statement, on its own connection (ALTER commits whatever is open on the connection it runs on) */
+  runDdl?(database: string, sql: string): Promise<void>;
+  /** Redis only: a separate connection for the key browser */
+  redisSession?(database: string): Promise<RedisSession>;
+  /** MongoDB only: the database itself, for the document browser */
+  mongoDb?(database: string): Promise<Db>;
 }
 
 class MysqlDriver implements Driver {
@@ -200,6 +208,17 @@ class MysqlDriver implements Driver {
       await withDeadline(3000, w.end()).catch(() => w.destroy());
     }
   }
+  async runDdl(db: string, sql: string) {
+    const w = await this.create();
+    try {
+      // the texts in the statement are written with backslash escapes, so the server must read them that way
+      await w.query("SET SESSION lock_wait_timeout = 10, SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
+      await w.query(`USE ${this.quoteIdent(db)}`);
+      await w.query(sql); // no time limit: rebuilding a large table can take long
+    } finally {
+      await withDeadline(3000, w.end()).catch(() => w.destroy());
+    }
+  }
   async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>, conn?: mysql.Connection) {
     const ks = Object.keys(key);
     const cs = Object.keys(changes);
@@ -300,33 +319,31 @@ class PostgresDriver implements Driver {
   }
   async tables(db: string) {
     const c = await this.use(db);
+    // information_schema hides tables this user has no permission for, so the list could be empty without a reason
     const r = await c.query(
-      `SELECT table_schema, table_name FROM information_schema.tables
-       WHERE table_schema NOT IN ('pg_catalog','information_schema')
-       ORDER BY table_schema, table_name`,
+      `SELECT n.nspname AS s, c.relname AS t FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+         AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'
+       ORDER BY 1, 2`,
     );
-    return r.rows.map((x) =>
-      x.table_schema === 'public' ? joinName(String(x.table_name)) : joinName(String(x.table_schema), String(x.table_name)),
-    );
+    return r.rows.map((x) => tableName(String(x.s), String(x.t)));
   }
   async columns(db: string, table: string) {
     const c = await this.use(db);
     const [schema, name] = this.parts(table);
     const r = await c.query(
-      `SELECT c.column_name, c.data_type, c.is_nullable,
-         (SELECT 'PRI' FROM pg_index i
-            JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
-           WHERE i.indisprimary AND a.attname = c.column_name
-             AND i.indrelid = format('%I.%I', c.table_schema, c.table_name)::regclass) AS k
-       FROM information_schema.columns c
-       WHERE c.table_schema = $1 AND c.table_name = $2 ORDER BY c.ordinal_position`,
+      // a domain is shown as the type below it, which is what matters for reading and writing values
+      `SELECT a.attname, CASE WHEN t.typtype = 'd' THEN format_type(t.typbasetype, t.typtypmod) ELSE format_type(a.atttypid, a.atttypmod) END AS type, a.attnotnull,
+         EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY (i.indkey)) AS pk
+       FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_type t ON t.oid = a.atttypid
+       WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`,
       [schema, name],
     );
     return r.rows.map((x) => ({
-      name: String(x.column_name),
-      type: String(x.data_type),
-      nullable: x.is_nullable === 'YES',
-      key: x.k ?? undefined,
+      name: String(x.attname),
+      type: String(x.type),
+      nullable: !x.attnotnull,
+      key: x.pk ? 'PRI' : undefined,
     }));
   }
   async query(sql: string, database?: string): Promise<QueryResult> {
@@ -438,6 +455,9 @@ class MongoDriver implements Driver {
   async close() {
     await this.client?.close().catch(() => undefined);
     this.client = undefined;
+  }
+  async mongoDb(db: string) {
+    return this.c.db(db);
   }
   async version() {
     const r = await this.c.db('admin').command({ buildInfo: 1 });
@@ -636,6 +656,18 @@ class TunneledDriver implements Driver {
   editInfo(db: string, t: string) { return this.d.editInfo(db, t); }
   updateRows(db: string, t: string, items: RowUpdate[]) { return this.d.updateRows(db, t, items); }
   updateRow(db: string, t: string, k: Record<string, unknown>, c: Record<string, unknown>) { return this.d.updateRow(db, t, k, c); }
+  async runDdl(db: string, sql: string) {
+    if (!this.d.runDdl) throw new Error('This database cannot be changed here.');
+    await this.d.runDdl(db, sql);
+  }
+  async redisSession(db: string) {
+    if (!this.d.redisSession) throw new Error('This is not a Redis connection.');
+    return this.d.redisSession(db);
+  }
+  async mongoDb(db: string) {
+    if (!this.d.mongoDb) throw new Error('This is not a MongoDB connection.');
+    return this.d.mongoDb(db);
+  }
 }
 
 function createPlainDriver(cfg: ConnectionConfig): Driver {

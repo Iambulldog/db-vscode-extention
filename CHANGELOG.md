@@ -2,6 +2,20 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - Unreleased
+
+### Added
+- **Inspector** for databases and tables, with tabs.
+- **Table editor and schema editor** for MySQL and MariaDB, with a preview of the SQL.
+- **Statement box above a table**, with suggestions for columns, tables and keywords. A filter stays after you save rows.
+- **Redis key browser:** keys grouped by `:`, with add, edit, rename, time limit and delete.
+- **MongoDB document browser:** documents, aggregation, schema, indexes and validation.
+- **PostgreSQL object tree:** schemas, tables, views, functions, types, extensions and more. Click a function to open its source.
+
+### Fixed
+- **PostgreSQL showed an empty database** when the user had no permission on its tables. They are now listed and marked "no permission". Materialized views are listed too.
+- Empty lists in the sidebar now say that there is nothing, instead of showing a blank row.
+
 ## [0.5.1] - 2026-12-19
 
 ### Important: upgrade from 0.5.0

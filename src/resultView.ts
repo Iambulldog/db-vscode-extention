@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { actionLog } from './actionLog';
+import { Assist, suggest } from './suggest';
 import { QueryResult } from './types';
 
 let panel: vscode.WebviewPanel | undefined;
@@ -35,7 +36,16 @@ export interface CellEdit {
 /** Resolves with the edits that were written, so the grid can mark them as saved. */
 export type ApplyHandler = (block: number, edits: CellEdit[]) => Promise<CellEdit[] | void>;
 
-export function showResults(title: string, blocks: ResultBlock[], onApply?: ApplyHandler) {
+/** The editable statement above a table, with the names it can suggest. */
+export interface SqlBox {
+  sql: string;
+  assist: Assist;
+  /** the user just ran it here, so typing continues in the box */
+  focus?: boolean;
+  run(sql: string): Promise<void>;
+}
+
+export function showResults(title: string, blocks: ResultBlock[], onApply?: ApplyHandler, box?: SqlBox) {
   if (!panel) {
     panel = vscode.window.createWebviewPanel(
       'dbConnect.results',
@@ -54,7 +64,15 @@ export function showResults(title: string, blocks: ResultBlock[], onApply?: Appl
   }
   listener?.dispose();
   const view = panel.webview;
-  listener = view.onDidReceiveMessage(async (m: { type: string; block: number; edits: CellEdit[] }) => {
+  listener = view.onDidReceiveMessage(async (m: { type: string; block: number; edits: CellEdit[]; sql?: unknown }) => {
+    if (m?.type === 'run' && box) {
+      try {
+        if (typeof m.sql === 'string' && m.sql.trim() && m.sql.length <= 1_000_000) await box.run(m.sql);
+      } finally {
+        void view.postMessage({ type: 'idle' });
+      }
+      return;
+    }
     if (m?.type !== 'apply' || !onApply) return;
     const valid =
       Number.isInteger(m.block) && m.block >= 0 && Array.isArray(m.edits) && m.edits.length <= 100000 &&
@@ -69,7 +87,7 @@ export function showResults(title: string, blocks: ResultBlock[], onApply?: Appl
     }
   });
   const nonce = crypto.randomBytes(16).toString('hex');
-  view.html = render(blocks, view.cspSource, nonce);
+  view.html = render(blocks, view.cspSource, nonce, box);
 }
 
 /** Cells holding plain text / numbers / booleans can be edited; dates, binary and nested values cannot. */
@@ -90,11 +108,14 @@ function cell(v: unknown): string {
   return esc(String(v));
 }
 
-function render(blocks: ResultBlock[], csp: string, nonce: string) {
+/** Safe inside a script element: "<" could otherwise close it. */
+const json = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+
+function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox) {
   const body = blocks
     .map((b, bi) => {
       const shown = actionLog.mask(b.sql);
-      const head = `<div class="sql">${esc(shown.length > 300 ? shown.slice(0, 300) + '…' : shown)}</div>`;
+      const head = box && blocks.length === 1 ? '' : `<div class="sql">${esc(shown.length > 300 ? shown.slice(0, 300) + '…' : shown)}</div>`;
       if (b.error) return `<section>${head}<div class="error">${esc(actionLog.mask(b.error))}</div></section>`;
       const r = b.result!;
       if (!r.columns.length) {
@@ -151,7 +172,14 @@ function render(blocks: ResultBlock[], csp: string, nonce: string) {
   td.ed { cursor: cell; }
   td.dirty { background: var(--vscode-diffEditor-insertedTextBackground, rgba(80,200,120,.25)) !important; outline: 1px solid var(--vscode-focusBorder); }
   td input { width: 100%; box-sizing: border-box; font: inherit; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-focusBorder); }
-</style></head><body>${body || '<p>No statements.</p>'}
+  #box { position: relative; margin-bottom: 10px; }
+  #sql { width: 100%; box-sizing: border-box; resize: vertical; min-height: 54px; padding: 7px 9px; font-family: var(--vscode-editor-font-family); font-size: 13px; line-height: 18px; tab-size: 2;
+         color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 3px; }
+  #sql:focus { outline: 1px solid var(--vscode-focusBorder); }
+  #tools { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
+${SUGGEST_CSS}
+</style></head><body>${box ? `<div id="box"><textarea id="sql" spellcheck="false" autocomplete="off" aria-label="Statement">${'\n'}${esc(box.sql)}</textarea>
+<div id="tools"><button id="run" class="primary">Run</button><span class="hint" id="boxhint">${BOX_HINT}</span></div></div>` : ''}${body || '<p>No statements.</p>'}
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const NULL_HTML = '<span class="null">NULL</span>';
@@ -232,5 +260,99 @@ function render(blocks: ResultBlock[], csp: string, nonce: string) {
       refresh(s);
     }
   });
-</script></body></html>`;
+</script>${box ? `<script nonce="${nonce}">${boxScript(box)}</script>` : ''}</body></html>`;
+}
+
+const BOX_HINT = 'Cmd/Ctrl+Enter runs · Ctrl+Space or Alt+Space suggests · Tab accepts';
+
+/** Text boxes with suggestions, shared by the pages. */
+export const SUGGEST_CSS = `
+  .pop { position: absolute; z-index: 5; min-width: 240px; max-width: 460px; max-height: 210px; overflow: auto; font-family: var(--vscode-editor-font-family); font-size: 12px;
+         background: var(--vscode-editorSuggestWidget-background); color: var(--vscode-editorSuggestWidget-foreground); border: 1px solid var(--vscode-editorSuggestWidget-border, var(--vscode-panel-border)); box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0,0,0,.35)); }
+  .pop div { display: flex; gap: 16px; padding: 3px 8px; cursor: pointer; white-space: nowrap; }
+  .pop div[aria-selected=true] { background: var(--vscode-editorSuggestWidget-selectedBackground); color: var(--vscode-editorSuggestWidget-selectedForeground, inherit); }
+  .pop span { margin-left: auto; opacity: .65; overflow: hidden; text-overflow: ellipsis; }`;
+
+/** Defines attachSuggest(box, names, onRun, oneLine): suggestions below the caret, Cmd/Ctrl+Enter runs (also Enter when oneLine). */
+export function suggestScript() {
+  return `
+const suggest = ${suggest.toString()};
+const attachSuggest = (ta, ASSIST, onRun, oneLine) => {
+  const pop = document.createElement('div'); pop.className = 'pop'; pop.setAttribute('role', 'listbox'); pop.hidden = true; ta.after(pop);
+  let list = { from: 0, items: [] }, at = 0, moved = false;
+  const fit = () => { if (ta.offsetHeight > 260 || !ta.offsetHeight) return; ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight + 2, 260) + 'px'; };
+  // where the caret is on screen: measured with a copy of the text in a hidden element
+  const place = () => {
+    const m = document.createElement('div'), cs = getComputedStyle(ta);
+    for (const p of ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'tabSize', 'paddingTop', 'paddingLeft', 'paddingRight', 'borderTopWidth', 'borderLeftWidth']) m.style[p] = cs[p];
+    Object.assign(m.style, { position: 'absolute', visibility: 'hidden', whiteSpace: 'pre-wrap', overflowWrap: 'break-word', boxSizing: 'border-box', top: '0', left: '0', width: ta.clientWidth + 'px' });
+    m.textContent = ta.value.slice(0, list.from);
+    const s = document.createElement('span'); s.textContent = ta.value.slice(list.from) || '.'; m.append(s);
+    ta.parentElement.append(m);
+    const r = s.getClientRects()[0], b = m.getBoundingClientRect(); const x = r.left - b.left, y = r.top - b.top; m.remove();
+    pop.style.left = Math.max(0, Math.min(x, ta.clientWidth - pop.offsetWidth)) + 'px';
+    pop.style.top = y - ta.scrollTop + 21 + 'px';
+  };
+  const close = () => { pop.hidden = true; list.items = []; };
+  const mark = () => [...pop.children].forEach((d, i) => { d.setAttribute('aria-selected', i === at); if (i === at) d.scrollIntoView({ block: 'nearest' }); });
+  const open = (asked) => {
+    if (ta.selectionStart !== ta.selectionEnd) return close();
+    list = suggest(ta.value, ta.selectionStart, ASSIST, asked); at = 0; moved = false;
+    if (!list.items.length) return close();
+    pop.replaceChildren(...list.items.map((s, i) => {
+      const d = document.createElement('div'); d.setAttribute('role', 'option'); d.append(s.label);
+      const k = document.createElement('span'); k.textContent = s.detail || s.kind; d.append(k);
+      d.onmousedown = (e) => { e.preventDefault(); at = i; accept(); };
+      return d;
+    }));
+    pop.hidden = false; place(); mark();
+  };
+  const accept = () => {
+    const s = list.items[at]; if (!s) return;
+    const next = ta.value[ta.selectionEnd] || '';
+    ta.setSelectionRange(list.from, ta.selectionEnd);
+    const text = s.insert + (/[(.]$/.test(s.insert) || /\\s/.test(next) || ASSIST.mongo ? '' : ' ');
+    // insertText keeps undo working
+    if (!document.execCommand('insertText', false, text)) ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, 'end');
+    close(); fit();
+  };
+  ta.addEventListener('input', (e) => { fit(); if (!e.isComposing) { if (e.inputType && e.inputType.startsWith('delete') && !/[\\w$]$/.test(ta.value.slice(0, ta.selectionStart))) close(); else open(false); } });
+  ta.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && onRun) { e.preventDefault(); close(); return onRun(); }
+    if (e.code === 'Space' && (e.ctrlKey || e.altKey)) { e.preventDefault(); return open(true); }
+    if (!pop.hidden) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const n = list.items.length; at = (at + (e.key === 'ArrowDown' ? 1 : -1) + n) % n; moved = true; return mark(); }
+      if (e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); return accept(); }
+      // Enter stays a new line unless something was typed or chosen
+      if (e.key === 'Enter' && (moved || ta.selectionStart > list.from)) { e.preventDefault(); return accept(); }
+      if (e.key === 'Escape') { e.preventDefault(); return close(); }
+      if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter'].includes(e.key)) close();
+    }
+    if (oneLine && e.key === 'Enter' && !e.shiftKey && onRun) { e.preventDefault(); onRun(); }
+  });
+  ta.addEventListener('blur', close); ta.addEventListener('scroll', close); ta.addEventListener('mousedown', close);
+  fit();
+};
+`;
+}
+
+function boxScript(box: SqlBox) {
+  return `
+(() => {
+  ${suggestScript()}
+  const ta = document.getElementById('sql'), hint = document.getElementById('boxhint');
+  const run = () => {
+    if (document.getElementById('run').disabled) return;
+    if (document.querySelector('td.dirty')) { hint.textContent = 'You have changes that are not saved. Apply or discard them first.'; return; }
+    if (!ta.value.trim()) return;
+    hint.textContent = 'Running…';
+    document.querySelectorAll('button').forEach((b) => b.disabled = true);
+    vscode.postMessage({ type: 'run', sql: ta.value });
+  };
+  document.getElementById('run').onclick = run;
+  attachSuggest(ta, ${json(box.assist)}, run);
+  window.addEventListener('message', (e) => { if (e.data.type === 'idle') hint.textContent = ${json(BOX_HINT)}; });
+  ${box.focus ? 'ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);' : ''}
+})();`;
 }
