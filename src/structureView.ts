@@ -13,7 +13,7 @@ export interface Host {
   /** is this connection marked as production now? */
   production(connectionId: string): boolean;
   /** the structure changed: show it in the tree */
-  changed(): void;
+  changed(connectionId: string): void;
   /** put SQL into a new editor without running it */
   script(connectionId: string, database: string, sql: string): Promise<void>;
 }
@@ -201,7 +201,7 @@ export async function openTableEditor(host: Host, cfg: ConnectionConfig, target:
         panel.title = `${table} - Table`;
       }
       vscode.window.showInformationMessage(`Table "${table}" was changed.`);
-      host.changed();
+      host.changed(cfg.id);
       await load();
     } catch (e) {
       void view.postMessage({ type: 'result', error: message(e) });

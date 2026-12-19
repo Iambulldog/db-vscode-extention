@@ -829,6 +829,17 @@ function serialize(d: Driver): Driver {
           if (run && now === run) await v.call(target);
         };
       }
+      // its own connection, so nothing waits for it; but the driver must not be closed meanwhile
+      if (prop === 'runDdl') {
+        return async (...args: unknown[]) => {
+          reads++;
+          try {
+            return await v.apply(target, args);
+          } finally {
+            reads--;
+          }
+        };
+      }
       if (!queued.has(String(prop))) return v.bind(target);
       return (...args: unknown[]) => {
         const mine = prop === 'query' ? (args[2] as QueryOptions | undefined)?.run : undefined;
@@ -872,12 +883,16 @@ export function tlsHint(cfg: ConnectionConfig, e: unknown): Error {
   return err;
 }
 
-const SIDE = '#sidebar';
+/** extra connections of one saved connection, used by the sidebar and the pages while a query runs on the first one */
+const LANES = ['#2', '#3', '#4'];
+/** an extra connection that was not used for this long is closed */
+const IDLE_MS = 5 * 60_000;
 
-/** Keeps one open driver per connection id. */
+/** Keeps the open drivers: one per connection id, and extra ones for reading while that one is busy. */
 export class DriverPool {
   private drivers = new Map<string, Promise<Driver>>();
   private readOnly = new Map<string, boolean>();
+  private idle = new Map<string, NodeJS.Timeout>();
 
   async get(cfg: ConnectionConfig): Promise<Driver> {
     // read-only can be turned on in another window: a driver that may write must not stay in use
@@ -890,7 +905,7 @@ export class DriverPool {
       // its query shows soon enough whether the line works; asking now would only wait for it
       return load === 'run' ? Promise.resolve('') : withDeadline(load ? 3 * ALIVE_MS : ALIVE_MS, d.version());
     };
-    if (old && !(await old.then(alive).then(() => true, (e) => (e as { code?: string }).code === '25P02')) && this.drivers.get(cfg.id) === old) await this.close(cfg.id, true);
+    if (old && !(await old.then(alive).then(() => true, (e) => (e as { code?: string }).code === '25P02')) && this.drivers.get(cfg.id) === old) await this.closeOne(cfg.id, true);
     let p = this.drivers.get(cfg.id);
     if (!p) {
       p = (async () => {
@@ -902,31 +917,57 @@ export class DriverPool {
         }
         return d;
       })();
-      p.catch(() => this.drivers.delete(cfg.id));
+      p.catch(() => { if (this.drivers.get(cfg.id) === p) this.drivers.delete(cfg.id); });
       this.drivers.set(cfg.id, p);
       this.readOnly.set(cfg.id, !!cfg.readOnly);
     }
     return p;
   }
 
-  private async busy(id: string) {
-    return (await this.drivers.get(id)?.catch(() => undefined))?.load?.() === 'run';
+  private async load(id: string) {
+    return (await this.drivers.get(id)?.catch(() => undefined))?.load?.();
   }
 
-  /** For the sidebar: while a query of the user runs, a second connection, so that the lists do not wait for it. */
-  async browse(cfg: ConnectionConfig): Promise<Driver> {
-    if (await this.busy(cfg.id)) return this.get({ ...cfg, id: cfg.id + SIDE });
-    if (this.drivers.has(cfg.id + SIDE)) void this.close(cfg.id + SIDE);
-    return this.get(cfg);
+  /**
+   * For reading: a connection on which no query of the user runs, so that lists and tables do not wait for it.
+   * An extra connection is closed when it was not used for some time: do not keep the driver, ask again.
+   * `apart`: never the first one, where a transaction of the user may be open.
+   */
+  async browse(cfg: ConnectionConfig, apart = false): Promise<Driver> {
+    if (!apart && (await this.load(cfg.id)) !== 'run') return this.get(cfg);
+    let id = cfg.id + LANES[0];
+    for (const lane of LANES) {
+      if ((await this.load(cfg.id + lane)) === 'run') continue;
+      id = cfg.id + lane;
+      break;
+    }
+    this.closeLater(id);
+    return this.get({ ...cfg, id });
   }
 
-  /** The sidebar could not use its connection. A query of the user that runs on the other one goes on. */
+  private closeLater(id: string) {
+    clearTimeout(this.idle.get(id));
+    const timer = setTimeout(async () => {
+      if (await this.load(id)) this.closeLater(id);
+      else await this.close(id);
+    }, IDLE_MS);
+    timer.unref();
+    this.idle.set(id, timer);
+  }
+
+  /** The sidebar could not use its connection. Those on which a query of the user runs go on. */
   async drop(id: string) {
-    await this.close((await this.busy(id)) ? id + SIDE : id, true);
+    const all = [id, ...LANES.map((l) => id + l)].filter((x) => this.drivers.has(x));
+    await Promise.all(all.map(async (x) => { if ((await this.load(x)) !== 'run') await this.closeOne(x, true); }));
   }
 
   async close(id: string, keepLost = false) {
-    if (this.drivers.has(id + SIDE)) await this.close(id + SIDE);
+    await Promise.all([id, ...LANES.map((l) => id + l)].map((x) => this.closeOne(x, keepLost)));
+  }
+
+  private async closeOne(id: string, keepLost: boolean) {
+    clearTimeout(this.idle.get(id));
+    this.idle.delete(id);
     const p = this.drivers.get(id);
     this.drivers.delete(id);
     if (p) await (await p.catch(() => undefined))?.close(keepLost);

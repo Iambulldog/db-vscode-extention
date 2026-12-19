@@ -100,6 +100,49 @@ test('production, stop and history', { skip: !ports.postgres && 'postgres is not
     assert.deepEqual(box.items.map((i) => i.label), ['five']);
     box.hide();
   });
+  await t.test('foreign key and back; tables open while a query runs', async () => {
+    await run('DROP TABLE IF EXISTS dbc_child, dbc_parent; CREATE TABLE dbc_parent (id INT PRIMARY KEY, word TEXT); CREATE TABLE dbc_child (id INT PRIMARY KEY, parent INT CONSTRAINT up REFERENCES dbc_parent); INSERT INTO dbc_parent VALUES (7, $$seven$$), (8, $$eight$$); INSERT INTO dbc_child VALUES (1, 8), (2, NULL)');
+    await open('SELECT pg_sleep(30)');
+    const slow = commands.get('dbConnect.runQuery')();
+    await until(() => context['dbConnect.running'], 'running');
+    await wait(200);
+    const t0 = Date.now();
+    await commands.get('dbConnect.openTable')({ kind: 'table', connectionId: 'live', database: 'postgres', table: 'dbc_child', label: 'dbc_child' });
+    assert(Date.now() - t0 < 5000);
+    const html = () => ui.panel.webview.html;
+    assert.equal(html().match(/data-fk="up"/g).length, 1); // not on NULL
+    await ui.panel.send({ type: 'follow', link: 'up', row: 0 });
+    assert(html().includes('>eight<') && !html().includes('>seven<') && html().includes('← dbc_child'), html().slice(-3000));
+    await ui.panel.send({ type: 'back' });
+    assert(html().includes('data-fk="up"') && !html().includes('id="back"'));
+    await commands.get('dbConnect.stopQuery')();
+    await slow;
+  });
+  await t.test('names are suggested in a query that has a connection', async () => {
+    const ask = async (text, how = { triggerKind: 0 }) => {
+      const doc = { ...vscode.window.activeTextEditor.document, getText: () => text, offsetAt: (p) => p, positionAt: (p) => p };
+      const r = await ui.completer.provideCompletionItems(doc, text.length, { isCancellationRequested: false }, how);
+      return r?.items.map((i) => i.insertText);
+    };
+    assert.deepEqual(await ask('SELECT 1; SELECT c.par FROM x; SELECT * FROM dbc_chi'), ['dbc_child']);
+    assert.deepEqual(await ask('SELECT * FROM dbc_child c WHERE c.', { triggerKind: 1, triggerCharacter: '.' }), ['id', 'parent']);
+    assert.equal(await ask('SELECT * FROM dbc_child WHERE id = 1 ', { triggerKind: 1, triggerCharacter: ' ' }), undefined);
+    await run('ALTER TABLE dbc_child ADD COLUMN fresh INT');
+    assert.deepEqual(await ask('SELECT * FROM dbc_child c WHERE c.fr'), ['fresh']); // a change is seen at once
+    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument({ language: 'sql', content: '' }));
+    assert.equal(await ask('SELECT * FROM dbc_chi'), undefined); // no connection chosen
+  });
+  await t.test('sessions page', async () => {
+    const results = ui.panel;
+    await commands.get('dbConnect.processes')({ connectionId: 'live' });
+    const page = ui.panel;
+    await page.send({ type: 'auto', on: true });
+    assert.equal(page.last.type, 'list', JSON.stringify(page.last));
+    assert(page.last.list.length >= 1);
+    page.dispose();
+    ui.panel = results;
+    await run('DROP TABLE dbc_child, dbc_parent');
+  });
   await t.test('read-only counts at once, also when it was turned on in another window', async () => {
     await store.save({ ...(await store.getWithPassword('live')), readOnly: true });
     const page = await run('CREATE TABLE dbc_ui (a INT)');

@@ -89,7 +89,7 @@ export function openMongoBrowser(host: Host, cfg: ConnectionConfig, db: string, 
       const { col } = await open();
       const r = await col.insertMany(list);
       log(`Insert into ${name}`, `${r.insertedCount} document(s) inserted`);
-      host.changed();
+      host.changed(cfg.id);
       return r.insertedCount;
     },
     import: async (_a, log) => {
@@ -193,7 +193,7 @@ export function openMongoBrowser(host: Host, cfg: ConnectionConfig, db: string, 
       const cursor = col.aggregate(p.writes ? p.stages : [...p.stages, { $limit: AGG_ROWS }], { ...TYPED, ...(p.writes ? {} : { maxTimeMS: 60_000 }) });
       const list = await cursor.toArray();
       log(`Aggregate ${name}: ${p.stages.map((s) => Object.keys(s)[0]).join(' → ') || 'no stages'}`, p.writes ? 'Done' : `${list.length} document(s)`);
-      if (p.writes) host.changed();
+      if (p.writes) host.changed(cfg.id);
       return { docs: show(list), cut: list.length === AGG_ROWS && !p.writes, writes: p.writes };
     },
     schema: async (a, log) => {

@@ -89,7 +89,7 @@ export function openRedisBrowser(host: Host, cfg: ConnectionConfig, db: string, 
       await createKey(send, k, str(a.kind), item(a.item) ?? [], Number(a.ttl) || 0);
       listed.add(k);
       log(`Redis create ${k}`, 'Created');
-      host.changed();
+      host.changed(cfg.id);
       return true;
     },
     rename: async (a, { send }, log) => {
@@ -99,7 +99,7 @@ export function openRedisBrowser(host: Host, cfg: ConnectionConfig, db: string, 
       listed.delete(k);
       listed.add(to);
       log(`Redis rename ${k}`, `Now ${to}`);
-      host.changed();
+      host.changed(cfg.id);
       return true;
     },
     ttl: async (a, { send }, log) => {
@@ -119,7 +119,7 @@ export function openRedisBrowser(host: Host, cfg: ConnectionConfig, db: string, 
       const n = await deleteKeys(send, keys);
       for (const k of keys) listed.delete(k);
       log(`Redis delete ${what}`, `${n} key(s) deleted`);
-      host.changed();
+      host.changed(cfg.id);
       return true;
     },
   };

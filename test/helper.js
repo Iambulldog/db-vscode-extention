@@ -24,6 +24,10 @@ const vscode = {
   TreeItem: class { constructor(l, c) { this.label = l; this.collapsibleState = c; } },
   TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
   DataTransferItem: class { constructor(v) { this.v = v; } async asString() { return this.v; } },
+  CompletionItemKind: { Field: 4, Struct: 21, Keyword: 13, Operator: 23 }, CompletionTriggerKind: { Invoke: 0, TriggerCharacter: 1 },
+  CompletionItem: class { constructor(l, k) { this.label = l; this.kind = k; } }, CompletionList: class { constructor(i, m) { this.items = i; this.isIncomplete = m; } },
+  Range: class { constructor(a, b) { this.start = a; this.end = b; } },
+  languages: { registerCompletionItemProvider: (_l, p) => { ui.completer = p; return { dispose() {} }; } },
   QuickPickItemKind: { Separator: -1 },
   ViewColumn: { Active: 1 },
   ProgressLocation: { Notification: 15, Window: 10 },
@@ -41,7 +45,7 @@ const vscode = {
     withProgress: (_o, f) => f({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) }),
     createOutputChannel: () => ({ appendLine() {} }),
     createWebviewPanel: () => {
-      const p = { webview: { postMessage: async (m) => { p.last = m; }, onDidReceiveMessage: (f) => { p.send = f; } }, reveal() {}, onDidDispose: (f) => { p.dispose = f; } };
+      const p = { webview: { postMessage: async (m) => { p.last = m; }, onDidReceiveMessage: (f) => { p.send = f; } }, visible: true, reveal() {}, onDidChangeViewState() {}, onDidDispose: (f) => { p.dispose = f; } };
       return (ui.panel = p);
     },
   },

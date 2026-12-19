@@ -19,7 +19,7 @@ export const CELL_MENU_CSS = `
 export const CELL_MENU_HTML = `<div id="menu" role="menu" hidden></div><div id="note" role="status" hidden></div>
 <dialog id="ced"><h3 id="cedt"></h3><textarea id="cedv" spellcheck="false" aria-label="Value"></textarea><p><button id="cedc">Cancel</button><button id="ceds" class="primary">OK</button></p></dialog>`;
 
-/** tools: what each block allows, { fn, remove } */
+/** tools: what each block allows, { fn, remove, links } */
 export const cellMenuScript = (tools: string) => `
   const TOOLS = ${tools};
   const menu = document.getElementById('menu'), ced = document.getElementById('ced'), cedv = document.getElementById('cedv'), noteBox = document.getElementById('note');
@@ -53,7 +53,11 @@ export const cellMenuScript = (tools: string) => `
     const send = (op, x) => () => vscode.postMessage({ type: 'cell', op, block: +b, rows, row: rowOf(td), col: colOf(td), edits: editsOf(b).filter((e) => rows.includes(e.row)), ...x });
     const cur = can ? current(td) : null, change = (f) => () => record(td, f(cur));
     const text = can && typeof cur === 'string' && !td.dataset.fn, dirty = td.classList.contains('dirty');
+    const tds = td.parentElement.children, filled = (c) => tds[c + 1] && !(tds[c + 1].firstElementChild && tds[c + 1].firstElementChild.className === 'null' && /^(NULL|default)$/.test(tds[c + 1].textContent));
+    const links = isNew ? [] : (t.links || []).filter((l) => l.at.includes(colOf(td)));
     return [
+      ...links.map((l) => ['Open row in ' + l.to + (l.columns.length > 1 ? ' (' + l.columns.join(', ') + ')' : ''), () => follow(td, l.name), l.at.every(filled)]),
+      ...(links.length ? [null] : []),
       [can ? 'Edit value…' : 'View value…', () => openEditor(td, false), cell && !td.dataset.fn],
       null,
       ['Set to NULL', () => record(td, null), can && (cur !== null || dirty)],

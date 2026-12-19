@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: browse, query and edit MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with SSH tunnel and an Action Output log",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "publisher": "iambulldog",
   "license": "MIT",
   "engines": {
@@ -193,6 +193,11 @@
         "command": "dbConnect.saveQuery",
         "title": "Save Query…",
         "icon": "$(save)"
+      },
+      {
+        "command": "dbConnect.processes",
+        "title": "Sessions and Running Queries",
+        "icon": "$(pulse)"
       }
     ],
     "languages": [
@@ -376,6 +381,11 @@
           "command": "dbConnect.moveToFolder",
           "when": "viewItem == connection",
           "group": "2_folder"
+        },
+        {
+          "command": "dbConnect.processes",
+          "when": "viewItem == connection",
+          "group": "1_edit@0"
         }
       ],
       "editor/title": [
@@ -489,6 +499,10 @@
         {
           "command": "dbConnect.stopQuery",
           "when": "dbConnect.running"
+        },
+        {
+          "command": "dbConnect.processes",
+          "when": "false"
         }
       ]
     },

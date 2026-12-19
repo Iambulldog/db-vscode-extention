@@ -28,6 +28,11 @@ Changing the **Server Type** tab in the connect form switches the default port a
 - **Secure passwords:** database and SSH passwords are stored in VS Code SecretStorage, never in settings. When editing, leave the password field empty to keep the saved one.
 - **Table preview:** click a table to see its first rows (default 100, change with `dbConnect.pageSize`). Change the statement above the rows and press **Cmd/Ctrl+Enter** to filter or sort. Column names, tables and keywords are suggested while you type (**Tab** accepts, **Ctrl+Space** or **Alt+Space** asks). Rows stay editable on MySQL, MariaDB and PostgreSQL while the statement reads `SELECT *` from that table with only `WHERE`, `ORDER BY` or `LIMIT`.
 - **New Query:** open an SQL editor and press **Cmd+Enter** (Mac) or **Ctrl+Enter** (Windows/Linux). It runs the selected text, or the whole file if nothing is selected. Statements are split on `;`, skipping semicolons inside strings and comments. The splitter follows each database's rules, for example `GO` batches in SQL Server, `/` ends a PL/SQL block in Oracle, and `$$` bodies in PostgreSQL.
+- **Suggestions in the query editor:** tables, columns and keywords appear while you type. After `u.` you get the columns of the table that `u` stands for, and after a schema or database its tables. In a `.mongo` file: collections, methods and field names. The editor needs a connection: open it with **New Query**, or choose one in the status bar.
+- **Work while a query runs:** the sidebar, tables and inspectors use an extra connection while a long query runs, so you need not wait for it. Up to three extra connections are opened, and closed again when they are not used. They do not see changes your query has not committed. Another query editor on the same connection still waits, because the editors share one session.
+- **Follow a foreign key** (MySQL, MariaDB, PostgreSQL, SQL Server): click **↗** in a cell, or right-click it and choose **Open row in …**. The **←** button takes you back.
+- **Sessions on the server:** see [Sessions and running queries](#sessions-and-running-queries).
+- **Status bar:** **DB Connect** at the bottom of the window opens the sidebar.
 - **Stop a query:** press the ⏹ button of the editor, **Stop** above a table, or **Cancel** in the notification that appears after a moment. With Redis the connection is closed and opened again.
 - **Query history and saved queries:** **DB Connect: Query History** lists what you ran, and **Save Query…** keeps a query under a name. A chosen query is opened, not run. Queries that look like they hold a password are never kept. Set `dbConnect.queryHistorySize` to 0 to turn the history off.
 - **Database choice before running:** if a query file has no database selected, the extension asks you to pick one first.
@@ -50,6 +55,17 @@ Two choices in the connect form, under **Safety**:
 - **Read-only** refuses every change: in queries, tables, imports, the Redis and MongoDB browsers, and Server Jobs imports. On MySQL, MariaDB, PostgreSQL and Oracle the server is also asked for a read-only transaction, so a function that writes is refused too. On SQL Server, MongoDB and Redis only DB Connect checks the statement.
 
 Both are a safety net against mistakes. For real protection, use a database user that may only read.
+
+## Sessions and running queries
+
+Right-click a connection and choose **Sessions and Running Queries** (MySQL, MariaDB, PostgreSQL, SQL Server). The page shows what every program runs on the server, for how long, and which session waits for which. It refreshes every 3 seconds while it is open.
+
+- A session that blocks others is at the top, also when it only left a transaction open.
+- **Stop query…** ends the statement and keeps the connection. SQL Server does not have this; there you can only end the session.
+- **End session…** closes the connection of that program. Its changes that were not committed are undone.
+- You confirm both first. Nothing is stopped when the query you saw has finished in the meantime. On a read-only connection the buttons are missing.
+- Without extra rights you see only your own sessions: `PROCESS` on MySQL and MariaDB, `pg_read_all_stats` on PostgreSQL, `VIEW SERVER STATE` on SQL Server.
+- MariaDB does not say which session holds up an `ALTER TABLE`; the state shows only that it waits.
 
 ## Export and import
 

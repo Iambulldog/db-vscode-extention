@@ -144,3 +144,56 @@ test('~/.ssh/config', () => {
   assert.equal(C.sshHost('db.example.com', file).host, 'db.example.com');
   fs.rmSync(dir, { recursive: true });
 });
+
+test('names in the query editor', async () => {
+  const { complete, tablesIn } = require(R + 'complete.js');
+  const refs = (q, type = 'mysql') => tablesIn(q, type).map((r) => [r.schema, r.table, r.alias].map((x) => x ?? '').join('|'));
+  assert.deepEqual(refs('SELECT * FROM users u JOIN `my db`.`orders` AS o ON 1 LEFT JOIN items WHERE 1'), ['|users|u', 'my db|orders|o', '|items|']);
+  assert.deepEqual(refs('SELECT 1 FROM a, b x, (SELECT * FROM inner1) y, c WHERE 1'), ['|a|', '|b|x', '|c|', '|inner1|']);
+  assert.deepEqual(refs("UPDATE t SET a = 'FROM x' -- FROM y\n WHERE b"), ['|t|']);
+  assert.deepEqual(refs('INSERT INTO "S"."T" (a) SELECT 1', 'postgres'), ['S|T|']);
+  assert.deepEqual(refs('SELECT * FROM [dbo].[a b] z', 'sqlserver'), ['dbo|a b|z']);
+  assert.deepEqual(refs('SELECT * FROM '), []);
+
+  const T = { users: ['id', 'name', 'order'], orders: ['id', 'user_id', 'total'], 'sales.deals': ['id', 'won'] };
+  const names = {
+    tables: async (db) => (db === 'other' ? ['far'] : Object.keys(T)), databases: async () => ['other'],
+    columns: async (t, db) => (db === 'other' ? ['far_col'] : T[t] ?? []).map((name) => ({ name, type: 'int' })),
+    ident: (n) => (n === 'order' ? '"order"' : n),
+  };
+  // | is the caret
+  const at = async (q, type = 'postgres', asked = true) => {
+    const caret = q.indexOf('|');
+    const r = await complete(q.replace('|', ''), caret, type, names, asked);
+    return r.items.map((x) => x.insert);
+  };
+  assert.deepEqual(await at('SELECT * FROM |'), ['users', 'orders', 'sales.deals']);
+  assert.deepEqual(await at('SELECT * FROM us|'), ['users']);
+  assert.deepEqual(await at('SELECT u.| FROM users u JOIN orders o ON o.user_id = u.id'), ['id', 'name', '"order"']);
+  assert.deepEqual(await at('SELECT * FROM users u JOIN orders o ON o.us|'), ['user_id']);
+  assert.deepEqual((await at('SELECT * FROM users u JOIN orders o ON i|')).slice(0, 2), ['u.id', 'o.id']);
+  assert.equal((await at('SELECT * FROM users WHERE na|'))[0], 'name');
+  assert.equal((await at('SELECT * FROM sales.deals WHERE wo|'))[0], 'won');
+  assert.deepEqual(await at('SELECT * FROM sales.|'), ['deals']);
+  assert.deepEqual(await at('SELECT * FROM other.|', 'mysql'), ['far']);
+  assert.equal((await at('SELECT * FROM other.far WHERE fa|', 'mysql'))[0], 'far_col');
+  assert.equal((await at('sel|'))[0], 'SELECT');
+  for (const q of ["SELECT * FROM users WHERE name = 'u.|", "SELECT * FROM users WHERE name = 'na|", 'SELECT 1 -- users.|', 'SELECT 1 /* users.| */', 'SELECT 1.|']) assert.deepEqual(await at(q), [], q);
+  assert.deepEqual(await at('db.us|', 'mongodb'), ['users']);
+  assert.deepEqual(await at('db.users.findO|', 'mongodb'), ['findOne']);
+  assert.equal((await at('db.users.find({ na|', 'mongodb'))[0], 'name');
+});
+
+test('the value of a foreign key is written exactly', () => {
+  const { followSql, follows } = require(R + 'foreignKeys.js');
+  const d = { quoteIdent: (n) => `<${n}>`, quoteTable: (t, db) => `<${db}.${t}>` };
+  const k = { name: 'k', columns: ['a', 'b'], target: ['x', 'y'], database: 'd', table: 't' };
+  const sql = (type, row, types = {}) => followSql(d, type, k, row, new Map(Object.entries(types)), 5);
+  assert.equal(sql('mysql', { a: '9007199254740993', b: "it's\\" }, { a: 'bigint unsigned', b: 'varchar(5)' }), "SELECT * FROM <d.t> WHERE <x> = 9007199254740993 AND <y> = 'it''s\\\\' LIMIT 5");
+  assert.equal(sql('mysql', { a: '1', b: Buffer.from([0, 255]) }, { a: 'varchar(9)' }), "SELECT * FROM <d.t> WHERE <x> = '1' AND <y> = x'00ff' LIMIT 5");
+  assert.equal(sql('postgres', { a: true, b: Buffer.from([1]) }), "SELECT * FROM <d.t> WHERE <x> = true AND <y> = decode('01', 'hex') LIMIT 5");
+  assert.equal(sql('sqlserver', { a: 'ไ', b: 1 }), "SELECT TOP 5 * FROM <d.t> WHERE <x> = N'ไ' AND <y> = 1");
+  assert.equal(sql('mysql', { a: "1 OR 1=1", b: 1 }, { a: 'int' }), "SELECT * FROM <d.t> WHERE <x> = '1 OR 1=1' AND <y> = 1 LIMIT 5");
+  assert.equal(sql('mysql', { a: new Date(), b: 1 }), undefined);
+  assert(!follows(k, { a: 1, b: null }));
+});

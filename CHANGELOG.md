@@ -2,6 +2,17 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - Unreleased
+
+### Added
+- **Suggestions in the query editor:** tables, columns (also after an alias such as `u.`) and keywords; collections and fields for MongoDB.
+- **Sessions and Running Queries** (right-click a connection): what runs on the server, for how long and who waits for whom, with **Stop query** and **End session**. MySQL, MariaDB, PostgreSQL and SQL Server.
+- **Foreign keys:** click ↗ in a cell to open the row it refers to, and ← to return.
+- **DB Connect in the status bar** opens the sidebar.
+
+### Changed
+- **Tables, inspectors and the sidebar no longer wait for a long query** on the same connection. They use an extra connection while it runs.
+
 ## [0.7.1] - 2026-12-19
 
 ### Fixed

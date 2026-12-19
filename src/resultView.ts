@@ -76,6 +76,11 @@ export interface GridExtras {
   /** shown above the result when it is production or read-only */
   connection?: ConnectionConfig;
   stop?(): Promise<void>;
+  /** foreign keys: the columns that lead to a row of another table */
+  links?: { name: string; columns: string[]; to: string }[];
+  follow?(link: string, row: number): Promise<void>;
+  /** return to the table this one was opened from */
+  back?: { label: string; open(): Promise<unknown> };
   remove?(block: number, rows: number[]): Promise<void>;
   export?(block: number): Promise<void>;
 }
@@ -173,8 +178,19 @@ export function showResults(title: string, blocks: ResultBlock[], onApply?: Appl
   }
   listener?.dispose();
   const view = panel.webview;
-  listener = view.onDidReceiveMessage(async (m: { type: string; block: number; edits: CellEdit[]; sql?: unknown; term?: unknown; column?: unknown; sort?: unknown }) => {
+  listener = view.onDidReceiveMessage(async (m: { type: string; block: number; edits: CellEdit[]; sql?: unknown; term?: unknown; column?: unknown; sort?: unknown; link?: unknown; row?: unknown }) => {
     if (m?.type === 'stop') return void more.stop?.();
+    if (m?.type === 'follow' || m?.type === 'back') {
+      try {
+        if (m.type === 'back') await more.back?.open();
+        else if (typeof m.link === 'string' && Number.isInteger(m.row)) await more.follow?.(m.link, m.row as number);
+      } catch (e) {
+        void view.postMessage({ type: 'note', text: actionLog.mask((e as Error).message) });
+      } finally {
+        void view.postMessage({ type: 'idle' });
+      }
+      return;
+    }
     if (m?.type === 'run' && box) {
       try {
         const text = (v: unknown, max: number) => (typeof v === 'string' && v.length <= max ? v : '');
@@ -210,7 +226,7 @@ export function showResults(title: string, blocks: ResultBlock[], onApply?: Appl
     }
   });
   const nonce = crypto.randomBytes(16).toString('hex');
-  view.html = render(blocks, view.cspSource, nonce, box, more.connection);
+  view.html = render(blocks, view.cspSource, nonce, box, more);
 }
 
 /** Cells holding plain text / numbers / booleans can be edited; dates, binary and nested values cannot. */
@@ -237,7 +253,8 @@ const UNSET_HTML = '<span class="null">default</span>';
 /** Safe inside a script element: "<" could otherwise close it. */
 const json = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
-function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox, conn?: ConnectionConfig) {
+function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox, more: GridExtras = {}) {
+  const conn = more.connection;
   const body = blocks
     .map((b, bi) => {
       const shown = actionLog.mask(b.sql);
@@ -257,14 +274,19 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox,
         .join('');
       const ed = b.edit;
       const canEdit = (c: string) => !!ed && !ed.keys.includes(c) && !ed.locked?.includes(c) && (!ed.columns || ed.columns.includes(c));
+      // only a column of one key is marked; the menu offers every key
+      const linked = (row: Record<string, unknown>, c: string) => {
+        const l = bi ? undefined : more.links?.find((x) => x.columns.includes(c));
+        return l && l.columns.every((x) => row[x] !== null && row[x] !== undefined) ? ` data-fk="${esc(l.name)}" title="Open the row in ${esc(l.to)}: click ↗"` : '';
+      };
       const rows = r.rows
         .map(
           (row, i) =>
             `<tr><td class="idx">${i + 1}</td>${r.columns
               .map((c, ci) =>
                 canEdit(c) && editable(row[c])
-                  ? `<td class="ed" data-r="${i}" data-c="${ci}" data-null="${row[c] == null ? 1 : 0}">${cell(row[c])}</td>`
-                  : `<td>${cell(row[c])}</td>`,
+                  ? `<td class="ed" data-r="${i}" data-c="${ci}" data-null="${row[c] == null ? 1 : 0}"${linked(row, c)}>${cell(row[c])}</td>`
+                  : `<td${linked(row, c)}>${cell(row[c])}</td>`,
               )
               .join('')}</tr>`,
         )
@@ -311,6 +333,10 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox,
   th[aria-sort=ascending]::after { content: ' ▲'; font-size: 9px; } th[aria-sort=descending]::after { content: ' ▼'; font-size: 9px; }
   #find { display: flex; gap: 8px; margin-top: 8px; } #find input { flex: 0 1 340px; } #find select { max-width: 200px; }
   #find input, #find select { font: inherit; font-size: 12px; padding: 3px 7px; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 3px; }
+  td[data-fk] { position: relative; padding-right: 24px; }
+  td[data-fk]::after { content: '↗'; position: absolute; right: 0; top: 0; bottom: 0; width: 20px; display: grid; place-items: center; cursor: pointer; opacity: .55; color: var(--vscode-textLink-foreground); }
+  td[data-fk]:hover::after { opacity: 1; } td[data-fk]:has(input)::after { display: none; }
+  #back { margin-bottom: 8px; }
   tr.new td { border-top-style: dashed; }
   td.ed { cursor: cell; }
   td.dirty { background: var(--vscode-diffEditor-insertedTextBackground, rgba(80,200,120,.25)) !important; outline: 1px solid var(--vscode-focusBorder); }
@@ -323,7 +349,7 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox,
 ${SUGGEST_CSS}
 ${CELL_MENU_CSS}${conn?.production ? PRODUCTION_CSS : ''}
   .conn { font-size: 12px; margin: 4px 0 8px; } .conn.prod { color: var(--vscode-errorForeground); font-weight: 600; }
-</style></head><body>${conn && (conn.production || conn.readOnly) ? `<div class="conn${conn.production ? ' prod' : ''}">${esc(nameOf(conn))}${conn.readOnly ? ' · read-only' : ''}</div>` : ''}${box ? `<div id="box"><textarea id="sql" spellcheck="false" autocomplete="off" aria-label="Statement">${'\n'}${esc(box.sql)}</textarea>
+</style></head><body>${conn && (conn.production || conn.readOnly) ? `<div class="conn${conn.production ? ' prod' : ''}">${esc(nameOf(conn))}${conn.readOnly ? ' · read-only' : ''}</div>` : ''}${more.back ? `<button id="back">← ${esc(more.back.label)}</button>` : ''}${box ? `<div id="box"><textarea id="sql" spellcheck="false" autocomplete="off" aria-label="Statement">${'\n'}${esc(box.sql)}</textarea>
 <div id="tools"><button id="run" class="primary">Run</button><button id="stop" hidden>Stop</button><span class="hint" id="boxhint">${BOX_HINT}</span></div>${box.find ? findBar(box.find) : ''}</div>` : ''}${body || '<p>No statements.</p>'}${CELL_MENU_HTML}
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
@@ -389,10 +415,20 @@ ${CELL_MENU_CSS}${conn?.production ? PRODUCTION_CSS : ''}
     input.addEventListener('blur', () => finish(true));
     input.finish = finish;
   };
-  document.addEventListener('dblclick', (e) => startEdit(e.target.closest && e.target.closest('td.ed')));
+  const leave = (m) => {
+    if ([...pending.values()].some((x) => x.size)) return note('You have changes that are not saved. Apply or discard them first.');
+    document.querySelectorAll('button').forEach((x) => x.disabled = true);
+    vscode.postMessage(m);
+  };
+  const follow = (td, link) => leave({ type: 'follow', link, row: td.parentElement.rowIndex - 1 });
+  // the arrow is drawn by the style sheet, so the text of the cell stays its value
+  const onArrow = (e) => { const td = e.target.closest && e.target.closest('td[data-fk]'); return td && !td.querySelector('input') && e.clientX > td.getBoundingClientRect().right - 22 ? td : null; };
+  const backButton = document.getElementById('back'); if (backButton) backButton.onclick = () => leave({ type: 'back' });
+  document.addEventListener('dblclick', (e) => { if (!onArrow(e)) startEdit(e.target.closest && e.target.closest('td.ed')); });
   document.addEventListener('click', (e) => {
     const s = e.target.closest && e.target.closest('section'); if (!s) return;
-    const b = s.dataset.b;
+    const b = s.dataset.b, arrow = onArrow(e);
+    if (arrow) return follow(arrow, arrow.dataset.fk);
     if (e.target.classList.contains('export')) return vscode.postMessage({ type: 'export', block: +b });
     if (e.target.classList.contains('addrow')) {
       // the last row is always an empty one
@@ -424,7 +460,7 @@ ${CELL_MENU_CSS}${conn?.production ? PRODUCTION_CSS : ''}
       refresh(s);
     }
   });
-${cellMenuScript(json(blocks.map((b) => ({ fn: !!b.edit?.expressions, remove: !!b.edit?.remove }))))}
+${cellMenuScript(json(blocks.map((b, i) => ({ fn: !!b.edit?.expressions, remove: !!b.edit?.remove, links: i ? [] : (more.links ?? []).map((l) => ({ ...l, at: l.columns.map((c) => b.result?.columns.indexOf(c) ?? -1) })) }))))}
 </script>${box ? `<script nonce="${nonce}">${boxScript(box)}</script>` : ''}</body></html>`;
 }
 
