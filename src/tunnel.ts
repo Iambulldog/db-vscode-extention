@@ -16,12 +16,11 @@ export function setHostTrust(f: HostTrust) {
   hostTrust = f;
 }
 
-/** Opens an SSH connection and a local TCP server that forwards to cfg.host:cfg.port through it. */
-export async function openTunnel(cfg: ConnectionConfig): Promise<Tunnel> {
+/** Logs in to the SSH server of the connection, after its identity was accepted. */
+export async function connectSsh(cfg: ConnectionConfig): Promise<Client> {
   const ssh = cfg.ssh;
   if (!ssh?.enabled) throw new Error('SSH tunnel is not enabled');
   const client = new Client();
-  const sockets = new Set<net.Socket>();
 
   await new Promise<void>((resolve, reject) => {
     client.once('ready', resolve);
@@ -57,6 +56,14 @@ export async function openTunnel(cfg: ConnectionConfig): Promise<Tunnel> {
       keepaliveInterval: 15000,
     });
   });
+  client.on('error', () => undefined);
+  return client;
+}
+
+/** Opens an SSH connection and a local TCP server that forwards to cfg.host:cfg.port through it. */
+export async function openTunnel(cfg: ConnectionConfig): Promise<Tunnel> {
+  const client = await connectSsh(cfg);
+  const sockets = new Set<net.Socket>();
 
   const server = net.createServer((sock) => {
     sockets.add(sock);
@@ -77,7 +84,6 @@ export async function openTunnel(cfg: ConnectionConfig): Promise<Tunnel> {
     client.end();
     throw e;
   }
-  client.on('error', () => undefined);
   return {
     port: (server.address() as net.AddressInfo).port,
     close: async () => {

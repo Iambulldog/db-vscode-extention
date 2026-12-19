@@ -1,5 +1,7 @@
 /** One row to change: the key that identifies it and the new values. */
 export interface RowUpdate {
+  /** a new row: `changes` holds its values and `key` is empty */
+  insert?: boolean;
   key: Record<string, unknown>;
   changes: Record<string, unknown>;
 }
@@ -49,9 +51,9 @@ function refused(e: unknown): boolean {
 }
 
 /** Everything or nothing: any failure, or a row that does not match exactly once, rolls the whole batch back. */
-export async function transact(
-  items: RowUpdate[],
-  tx: { begin(): Promise<void>; run(item: RowUpdate): Promise<number>; commit(): Promise<void>; rollback(): Promise<void> },
+export async function transact<T = RowUpdate>(
+  items: T[],
+  tx: { begin(): Promise<void>; run(item: T): Promise<number>; commit(): Promise<void>; rollback(): Promise<void> },
   limits = { runMs: 20000, commitMs: 15000 },
 ) {
   await withDeadline(limits.runMs, tx.begin(), 'The database').catch((e) => {

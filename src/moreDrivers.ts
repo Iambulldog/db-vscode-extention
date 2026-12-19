@@ -1,10 +1,11 @@
 import * as sql from 'mssql';
 import oracledb = require('oracledb');
-import { createClient } from 'redis';
+import { RESP_TYPES, createClient } from 'redis';
 import type { Driver } from './drivers';
 import { EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
 import { displayName, joinName, splitName } from './names';
 import { RedisSession } from './redisKeys';
+import { MssqlTransfer, OracleTransfer } from './transferMore';
 import { ColumnInfo, ConnectionConfig, QueryResult } from './types';
 
 const verify = (c: ConnectionConfig) => c.sslAllowSelfSigned === false;
@@ -159,7 +160,7 @@ export class MssqlDriver implements Driver {
           await tx.begin();
           await new sql.Request(tx).batch('SET LOCK_TIMEOUT 10000');
         },
-        run: (i) => this.updateRow(db, t, i.key, i.changes, tx),
+        run: (i) => (i.insert ? this.insertRow(db, t, i.changes, tx) : this.updateRow(db, t, i.key, i.changes, tx)),
         commit: async () => void (await tx.commit()),
         rollback: async () => void (await tx.rollback()),
       });
@@ -169,6 +170,17 @@ export class MssqlDriver implements Driver {
       if (!ok) (tx as unknown as { _acquiredConnection?: { close(): void } })._acquiredConnection?.close();
       await withDeadline(3000, pool.close()).catch(() => undefined);
     }
+  }
+  async transfer() {
+    return new MssqlTransfer(await this.makePool());
+  }
+  private async insertRow(db: string, t: string, values: Record<string, unknown>, tx: sql.Transaction) {
+    const cs = Object.keys(values);
+    const req = new sql.Request(tx);
+    cs.forEach((c, i) => req.input(`c${i}`, values[c] as never));
+    const r = await req.query(`SET NOCOUNT ON; INSERT INTO ${mssqlFull(db, t)} (${cs.map(br).join(', ')}) VALUES (${cs.map((_, i) => `@c${i}`).join(', ')}); SELECT @@ROWCOUNT AS n`);
+    const sets = r.recordsets as unknown as { n: number }[][];
+    return Number(sets[sets.length - 1][0].n);
   }
   async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>, tx?: sql.Transaction) {
     const ks = Object.keys(key);
@@ -319,6 +331,9 @@ export class OracleDriver implements Driver {
     if (bad) return { reason: `Key column "${bad.name}" (${bad.type}) cannot be read back exactly, so a row could be matched wrongly.` };
     return { keys: keys.map((k) => k.name) };
   }
+  async transfer() {
+    return new OracleTransfer(await this.create());
+  }
   async updateRows(owner: string, t: string, items: RowUpdate[]) {
     // a separate connection: a transaction the user left open on the main one is not touched or committed
     const w = await this.create();
@@ -330,6 +345,13 @@ export class OracleDriver implements Driver {
         run: async (i) => {
           // wait for a lock 5 seconds at most, on the table and then on the row, instead of hanging
           await w.execute(`LOCK TABLE ${this.quoteTable(t, owner)} IN ROW EXCLUSIVE MODE WAIT 5`);
+          if (i.insert) {
+            const cs = Object.keys(i.changes);
+            const values: Record<string, unknown> = {};
+            cs.forEach((c, n) => (values[`c${n}`] = i.changes[c]));
+            const r = await w.execute(`INSERT INTO ${this.quoteTable(t, owner)} (${cs.map(dq).join(', ')}) VALUES (${cs.map((_, n) => `:c${n}`).join(', ')})`, values as oracledb.BindParameters, { autoCommit: false });
+            return r.rowsAffected ?? 0;
+          }
           const ks = Object.keys(i.key);
           const b: Record<string, unknown> = {};
           ks.forEach((k, n) => (b[`k${n}`] = i.key[k]));
@@ -437,7 +459,9 @@ export class RedisDriver implements Driver {
       await c.quit().catch(() => undefined);
       throw e;
     }
-    return { send, close: async () => void (await c.quit().catch(() => undefined)) };
+    const bytes = (c as unknown as { withTypeMapping(m: object): { sendCommand(a: never): Promise<unknown> } }).withTypeMapping({ [RESP_TYPES.BLOB_STRING]: Buffer });
+    const raw = (a: (string | Buffer)[]) => bytes.sendCommand(a as never) as Promise<unknown>;
+    return { send, raw, close: async () => void (await c.quit().catch(() => undefined)) };
   }
   private get r() {
     if (!this.client) throw new Error('Not connected');

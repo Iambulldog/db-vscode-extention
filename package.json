@@ -128,6 +128,34 @@
         "command": "dbConnect.clearActionOutput",
         "title": "DB Connect: Clear Action Output",
         "icon": "$(clear-all)"
+      },
+      {
+        "command": "dbConnect.exportTable",
+        "title": "Export Data…"
+      },
+      {
+        "command": "dbConnect.importTable",
+        "title": "Import Data…"
+      },
+      {
+        "command": "dbConnect.exportDatabase",
+        "title": "Export Database…"
+      },
+      {
+        "command": "dbConnect.importSql",
+        "title": "Import File into Database…"
+      },
+      {
+        "command": "dbConnect.importOnServer",
+        "title": "Import on Server…"
+      },
+      {
+        "command": "dbConnect.exportOnServer",
+        "title": "Export on Server…"
+      },
+      {
+        "command": "dbConnect.serverJobs",
+        "title": "Server Jobs"
       }
     ],
     "languages": [
@@ -236,6 +264,41 @@
           "command": "dbConnect.deleteConnection",
           "when": "viewItem == connection",
           "group": "1_edit"
+        },
+        {
+          "command": "dbConnect.exportTable",
+          "when": "viewItem == table",
+          "group": "3_transfer@1"
+        },
+        {
+          "command": "dbConnect.importTable",
+          "when": "viewItem == table",
+          "group": "3_transfer@2"
+        },
+        {
+          "command": "dbConnect.exportDatabase",
+          "when": "viewItem == database",
+          "group": "3_transfer@1"
+        },
+        {
+          "command": "dbConnect.importSql",
+          "when": "viewItem == database",
+          "group": "3_transfer@2"
+        },
+        {
+          "command": "dbConnect.importOnServer",
+          "when": "viewItem == database",
+          "group": "4_server@1"
+        },
+        {
+          "command": "dbConnect.exportOnServer",
+          "when": "viewItem == database",
+          "group": "4_server@2"
+        },
+        {
+          "command": "dbConnect.serverJobs",
+          "when": "viewItem == database",
+          "group": "4_server@3"
         }
       ],
       "editor/title": [
@@ -280,6 +343,34 @@
         },
         {
           "command": "dbConnect.alterSchema",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.exportTable",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.importTable",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.exportDatabase",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.importSql",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.importOnServer",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.exportOnServer",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.serverJobs",
           "when": "false"
         }
       ]

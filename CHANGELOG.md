@@ -8,12 +8,19 @@ All notable changes to DB Connect are listed here. Versions follow [Semantic Ver
 - **Inspector** for databases and tables, with tabs.
 - **Table editor and schema editor** for MySQL and MariaDB, with a preview of the SQL.
 - **Statement box above a table**, with suggestions for columns, tables and keywords. A filter stays after you save rows.
+- **Sort and search a table** (MySQL, MariaDB, PostgreSQL): click a column name to sort, or search all columns. Both cover the whole table, and rows stay editable.
+- **Add rows in the grid** (MySQL, MariaDB, PostgreSQL, SQL Server, Oracle): fill in the empty last row. New rows and changes are saved in one transaction.
+- **Export and import** for every database: tables as CSV, JSON or SQL, whole databases as SQL (JSON for MongoDB and Redis), and SQL files.
+- **Import and export on the server** over SSH for large MySQL, MariaDB and PostgreSQL databases: the work goes on when VS Code is closed, with progress, log, stop and download.
+- SQL files of any size can be imported; they are read in parts.
+- **Right-click menu in the grid:** edit long values, set NULL or a function, delete rows, load and save files, copy and paste values and rows, change case. Right-click used to set NULL at once; it now opens the menu.
 - **Redis key browser:** keys grouped by `:`, with add, edit, rename, time limit and delete.
 - **MongoDB document browser:** documents, aggregation, schema, indexes and validation.
 - **PostgreSQL object tree:** schemas, tables, views, functions, types, extensions and more. Click a function to open its source.
 
 ### Fixed
 - **PostgreSQL showed an empty database** when the user had no permission on its tables. They are now listed and marked "no permission". Materialized views are listed too.
+- Double-clicking a value with line breaks no longer removes them. It opens a larger editor.
 - Empty lists in the sidebar now say that there is nothing, instead of showing a blank row.
 
 ## [0.5.1] - 2026-12-19

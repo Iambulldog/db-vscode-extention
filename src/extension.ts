@@ -7,12 +7,17 @@ import { displayName } from './names';
 import { setHostTrust } from './tunnel';
 import { actionLog } from './actionLog';
 import { SENSITIVE_COLUMN } from './mask';
-import { CellEdit, ResultBlock, showResults } from './resultView';
+import { exportMongo, exportRedis, importMongo, importRedis } from './transferJson';
+import type { Piece } from './dataFormat';
+import { exportOnServer, importOnServer, openServerJobs } from './serverJobs';
+import { exportDatabase, exportShown, exportTable, importSql, importTable } from './transferView';
+import { SqlExpr, sqlExpr } from './cellTools';
+import { CellEdit, NEW_ROWS, ResultBlock, RunRequest, showResults } from './resultView';
 import { openMongoBrowser } from './mongoView';
 import { openRedisBrowser } from './redisView';
 import { Host, openInspector, openSchemaEditor, openTableEditor } from './structureView';
 import { Assist } from './suggest';
-import { readsWholeRows } from './tableQuery';
+import { readsWholeRows, sortOf, withOrder, withSearch, withoutLimit } from './tableQuery';
 import { checkForUpdates } from './updater';
 import { DbNode, DbTreeProvider } from './treeProvider';
 
@@ -56,7 +61,9 @@ interface TableView {
   assist?: Assist;
   /** text of the statement box when it is not the standard preview */
   text?: string;
-  focus?: boolean;
+  /** text searched for, and the column ('' = all); added to the statement when it runs */
+  search?: { term: string; column: string };
+  focus?: 'sql' | 'search';
 }
 
 /** Can a name be written without quotes on this server? */
@@ -227,14 +234,22 @@ export function activate(ctx: vscode.ExtensionContext) {
               const wholeRows =
                 blocks.length === 1 &&
                 (sqls[0] === standard ||
-                  ((my || cfg.type === 'postgres') && readsWholeRows(sqls[0], driver.quoteTable(tableEdit.table, target.database), my)));
+                  ((my || cfg.type === 'postgres') && readsWholeRows(tableEdit.text ?? sqls[0], driver.quoteTable(tableEdit.table, target.database), my)));
               const info = wholeRows
                 ? await driver.editInfo(target.database, tableEdit.table)
                 : { reason: 'Rows can be edited only when the statement reads all columns (SELECT *) of this table, with WHERE, ORDER BY or LIMIT.' };
               if (!blocks[0].result.columns.length) reason = undefined;
               else if ('reason' in info) reason = info.reason;
               else if (!info.keys.every((k) => blocks[0].result!.columns.includes(k))) reason = 'The key column is missing from this result.';
-              else blocks[0].edit = { keys: info.keys, columns: info.columns, locked: info.locked };
+              else blocks[0].edit = { keys: info.keys, columns: info.columns, locked: info.locked, expressions: my || cfg.type === 'postgres', remove: my || cfg.type === 'postgres' };
+              const ed = blocks[0].edit;
+              if (ed && (my || ['postgres', 'sqlserver', 'oracle'].includes(cfg.type))) {
+                // text cannot be stored exactly in a binary column
+                const binary = my ? /blob|binary|^bit/i : /^bytea$|binary|image|blob|^(long )?raw|bfile/i;
+                const types = new Map((tableEdit.assist?.columns ?? []).map((c) => [c.name, c.type]));
+                const res = blocks[0].result;
+                ed.insert = res.columns.filter((c) => !ed.locked?.includes(c) && !binary.test(types.get(c) ?? '') && !res.rows.some((x) => Buffer.isBuffer(x[c])));
+              }
             } catch (e) {
               reason = 'Could not check whether this table can be edited. See Action Output.';
               actionLog.log(`Edit check ${name}`, (e as Error).message, Date.now() - t0, false);
@@ -253,31 +268,146 @@ export function activate(ctx: vscode.ExtensionContext) {
       },
     );
     if (!tableEdit) {
-      showResults(title, blocks);
+      showResults(title, blocks, undefined, undefined, { backslash: cfg.type === 'mysql' || cfg.type === 'mariadb', export: (bi) => exportShown('result', blocks[bi].result!.columns, blocks[bi].result!.rows, cfg.type === 'postgres' ? 'postgres' : 'mysql') });
       return blocks;
     }
     const onApply = (bi: number, edits: CellEdit[]) => applyEdits(target, tableEdit, sqls, title, blocks, bi, edits);
     const text = tableEdit.text ?? sqls.join(';\n');
+    const my = cfg.type === 'mysql' || cfg.type === 'mariadb';
+    let finder: { table: string; columns: string[]; name(c: string): string } | undefined;
+    if ((my || cfg.type === 'postgres') && target.database !== undefined) {
+      const driver = await getDriver(cfg).catch(() => undefined); // without a connection the error is shown instead
+      const binary = my ? /blob|binary|^bit|geom|point|polygon|linestring|vector/i : /^bytea$/i;
+      const known = new Map((tableEdit.assist?.columns ?? []).map((c) => [c.name, c.insert ?? c.name]));
+      if (driver) {
+        finder = {
+          table: driver.quoteTable(tableEdit.table, target.database),
+          columns: (tableEdit.assist?.columns ?? []).filter((c) => !binary.test(c.type ?? '')).map((c) => c.name),
+          name: (c) => known.get(c) ?? driver.quoteIdent(c),
+        };
+      }
+    }
     // a Redis key is shown with a helper, not a statement the user could change
     const box = cfg.type === 'redis' ? undefined : {
       sql: text,
       focus: tableEdit.focus,
+      find: finder && {
+        term: tableEdit.search?.term ?? '',
+        column: tableEdit.search?.column ?? '',
+        columns: finder.columns,
+        sort: sortOf(text, finder.table, my),
+      },
       assist: tableEdit.assist ?? { columns: [], tables: [], mongo: cfg.type === 'mongodb' },
-      run: async (sql: string) => {
-        const list = splitSql(sql, cfg.type);
-        if (list.length) await runSql(target, list, title, { ...tableEdit, text: sql, focus: true });
+      run: async (q: RunRequest) => {
+        let sql = q.sql;
+        const plain = 'the statement above reads only this table: SELECT * with WHERE, ORDER BY or LIMIT, and without comments, "\\", "#" or "$".';
+        if (finder && q.sort !== undefined) {
+          const now = sortOf(sql, finder.table, my);
+          const same = now?.column === q.sort;
+          // first click: ascending, second: descending, third: no order
+          const order = same && now.desc ? '' : finder.name(q.sort) + (same ? ' DESC' : '');
+          const next = withOrder(sql, finder.table, my, order);
+          if (next === undefined) throw new Error(`Sorting by a click works when ${plain}`);
+          sql = next;
+        }
+        let list = splitSql(sql, cfg.type);
+        if (!list.length) return;
+        const term = finder ? q.term : '';
+        if (finder && term) {
+          const names = q.column ? finder.columns.filter((c) => c === q.column) : finder.columns;
+          const next = withSearch(sql, finder.table, my, names.map(finder.name), term);
+          if (next === undefined) throw new Error(`Search works when ${plain}`);
+          list = [next];
+        }
+        const searched = term !== (tableEdit.search?.term ?? '') || (!!term && q.column !== tableEdit.search?.column);
+        await runSql(target, list, title, { ...tableEdit, text: sql, search: term ? { term, column: q.column } : undefined, focus: q.sort !== undefined ? undefined : searched ? 'search' : 'sql' });
       },
     };
-    showResults(title, blocks, onApply, box);
+    showResults(title, blocks, onApply, box, {
+      backslash: cfg.type === 'mysql' || cfg.type === 'mariadb',
+      export: async (bi) => {
+        const r = blocks[bi].result!;
+        const driver = await getDriver(cfg);
+        const name = driver.displayName(tableEdit.table);
+        const all = finder && blocks.length === 1 && readsWholeRows(text, finder.table, my) ? withoutLimit(text, finder.table, my) : undefined;
+        if (!finder && driver.transfer && target.database !== undefined) {
+          const whole = await vscode.window.showQuickPick([{ label: `The ${r.rows.length} row(s) shown`, whole: false }, { label: 'The whole table', whole: true }], { placeHolder: `Which rows of "${name}"?` });
+          if (!whole) return;
+          if (whole.whole) return exportTable({ cfg, driver, db: target.database, table: tableEdit.table });
+        }
+        if (!finder || !all || !driver.transfer) return exportShown(name, r.columns, r.rows, cfg.type === 'postgres' ? 'postgres' : 'mysql');
+        const term = tableEdit.search?.term;
+        const matching = term ? withSearch(all, finder.table, my, (tableEdit.search!.column ? [tableEdit.search!.column] : finder.columns).map(finder.name), term) : all;
+        const pick = await vscode.window.showQuickPick(
+          [
+            { label: `The ${r.rows.length} row(s) shown`, sql: sqls[0] },
+            { label: 'All rows', description: 'with the same WHERE, search and order, without LIMIT', sql: matching },
+          ],
+          { placeHolder: `Which rows of "${name}"?` },
+        );
+        if (pick?.sql) await exportTable({ cfg, driver, db: target.database!, table: tableEdit.table, sql: pick.sql.replace(/;\s*$/, '') });
+      },
+      remove: (bi, rows) => removeRows(target, tableEdit, sqls, title, blocks[bi], rows),
+    });
     return blocks;
   };
 
   const lit = (v: unknown) =>
     v === null
       ? 'NULL'
+      : v instanceof SqlExpr
+      ? v.sql
       : typeof v === 'string'
         ? `'${(v.length > 60 ? v.slice(0, 60) + '…' : v).replace(/'/g, "''").replace(/\r?\n/g, '\\n')}'`
         : String(v);
+
+  /** the values that identify a row; refuses a value that cannot be matched exactly */
+  const keyOf = (keys: string[], row: Record<string, unknown>, index: number) => {
+    const key: Record<string, unknown> = {};
+    for (const k of keys) {
+      const v = row[k];
+      const ok =
+        typeof v === 'string' || typeof v === 'boolean' ||
+        (typeof v === 'number' && Number.isSafeInteger(v)) ||
+        (typeof v === 'object' && v !== null && typeof (v as { _bsontype?: string })._bsontype === 'string');
+      if (!ok) throw new Error(`Row ${index + 1}: the key "${k}" cannot be read exactly, so the row is not changed.`);
+      key[k] = v;
+    }
+    return key;
+  };
+  const whereOf = (key: Record<string, unknown>, hide = false) =>
+    Object.entries(key).map(([k, v]) => `${k} = ${hide && SENSITIVE_COLUMN.test(k) ? '***' : lit(v)}`).join(' AND ');
+
+  const removeRows = async (target: QueryTarget, view: TableView, sqls: string[], title: string, block: ResultBlock | undefined, rows: number[]) => {
+    const res = block?.result;
+    const ed = block?.edit;
+    if (!res || !ed?.remove || !rows.length || !rows.every((r) => Number.isInteger(r) && res.rows[r])) return;
+    const cfg = await store.getWithPassword(target.connectionId);
+    if (!cfg) return;
+    const driver = await getDriver(cfg);
+    const keys = rows.map((r) => keyOf(ed.keys, res.rows[r], r));
+    const name = driver.displayName(view.table);
+    const list = keys.slice(0, 20).map((k) => `DELETE FROM ${name} WHERE ${whereOf(k)}`).join('\n') + (keys.length > 20 ? `\n… and ${keys.length - 20} more` : '');
+    const answer = await vscode.window.showWarningMessage(
+      `Delete ${keys.length} row(s) from "${name}" on ${cfg.name}?`,
+      { modal: true, detail: `This cannot be undone. Rows of other tables that refer to them may be deleted too (ON DELETE CASCADE). If one row fails, nothing is deleted.\n\n${list}` },
+      'Delete',
+    );
+    if (answer !== 'Delete') return;
+    const t0 = Date.now();
+    try {
+      if (!driver.deleteRows) throw new Error('Rows of this database cannot be deleted here.');
+      await driver.deleteRows(target.database ?? '', view.table, keys);
+    } catch (e) {
+      const unknown = e instanceof BatchError && e.unknown;
+      actionLog.log(`Delete ${keys.length} row(s) of ${name}`, (e as Error).message, Date.now() - t0, false);
+      void vscode.window.showErrorMessage(`${unknown ? '' : 'Nothing was deleted. '}${(e as Error).message}`);
+      return;
+    }
+    for (const k of keys) actionLog.log(`DELETE FROM ${name} WHERE ${whereOf(k, true)}`, '1 row deleted', Date.now() - t0);
+    void vscode.window.showInformationMessage(`${keys.length} row(s) deleted from "${name}".`);
+    await runSql(target, sqls, title, view);
+  };
 
   const applyEdits = async (
     target: QueryTarget,
@@ -310,10 +440,11 @@ export function activate(ctx: vscode.ExtensionContext) {
     const seen = new Set<string>();
     try {
       for (const e of edits) {
-        const row = Number.isInteger(e.row) ? res.rows[e.row] : undefined;
+        const isNew = !!ed.insert && Number.isInteger(e.row) && e.row >= res.rows.length && e.row < res.rows.length + NEW_ROWS;
+        const row = isNew ? {} : Number.isInteger(e.row) ? res.rows[e.row] : undefined;
         const col = Number.isInteger(e.col) ? res.columns[e.col] : undefined;
         if (!row || col === undefined) throw new Error('This cell is outside the table.');
-        if (ed.keys.includes(col) || ed.locked?.includes(col) || (ed.columns && !ed.columns.includes(col))) {
+        if (isNew ? !ed.insert!.includes(col) : ed.keys.includes(col) || ed.locked?.includes(col) || (ed.columns && !ed.columns.includes(col))) {
           throw new Error(`Column "${col}" cannot be edited.`);
         }
         const orig = row[col];
@@ -325,20 +456,12 @@ export function activate(ctx: vscode.ExtensionContext) {
         seen.add(`${e.row}|${e.col}`);
         let ch = byRow.get(e.row);
         if (!ch) {
-          const key: Record<string, unknown> = {};
-          for (const k of ed.keys) {
-            const v = row[k];
-            const ok =
-              typeof v === 'string' || typeof v === 'boolean' ||
-              (typeof v === 'number' && Number.isSafeInteger(v)) ||
-              (typeof v === 'object' && v !== null && typeof (v as { _bsontype?: string })._bsontype === 'string');
-            if (!ok) throw new Error(`Row ${e.row + 1}: the key "${k}" cannot be read exactly, so the row is not edited.`);
-            key[k] = v;
-          }
-          ch = { key, changes: {}, cells: [], label: ed.keys.map((k) => `${k} = ${lit(row[k])}`).join(' AND ') };
+          const key = isNew ? {} : keyOf(ed.keys, row, e.row);
+          ch = { ...(isNew ? { insert: true } : {}), key, changes: {}, cells: [], label: whereOf(key) };
           byRow.set(e.row, ch);
         }
-        const v = coerce(orig, e.value);
+        if (e.fn && !ed.expressions) throw new Error('An expression cannot be used here.');
+        const v = e.fn ? sqlExpr(e.value ?? '') : coerce(orig, e.value);
         ch.changes[col] = v;
         ch.cells.push(e);
       }
@@ -346,15 +469,21 @@ export function activate(ctx: vscode.ExtensionContext) {
       vscode.window.showErrorMessage((err as Error).message);
       return;
     }
-    const items = [...byRow.values()];
+    // in the order of the grid, new rows last
+    const items = [...byRow.entries()].sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+    const insertOf = (c: Change, hide: boolean) =>
+      `INSERT INTO ${name} (${Object.keys(c.changes).join(', ')}) VALUES (${Object.entries(c.changes).map(([k, v]) => (hide && SENSITIVE_COLUMN.test(k) ? '***' : lit(v))).join(', ')})`;
     const sqlOf = (c: Change) =>
-      `UPDATE ${name} SET ${Object.entries(c.changes).map(([k, v]) => `${k} = ${lit(v)}`).join(', ')} WHERE ${c.label}`;
-    const n = items.reduce((a, c) => a + c.cells.length, 0);
+      c.insert ? insertOf(c, false) : `UPDATE ${name} SET ${Object.entries(c.changes).map(([k, v]) => `${k} = ${lit(v)}`).join(', ')} WHERE ${c.label}`;
+    const changed = items.filter((c) => !c.insert);
+    const added = items.length - changed.length;
+    const n = changed.reduce((a, c) => a + c.cells.length, 0);
+    const what = [changed.length && `apply ${n} change(s) in ${changed.length} row(s)`, added && `add ${added} row(s)`].filter(Boolean).join(' and ');
     const warning = driver.atomicBatch
       ? 'All rows are saved together. If one fails, nothing is saved.'
       : 'WARNING: this database cannot undo a batch. If one row fails, the rows before it stay saved.';
     const answer = await vscode.window.showWarningMessage(
-      `Apply ${n} change(s) in ${items.length} row(s) of "${name}" on ${cfg.name}?`,
+      `${what[0].toUpperCase()}${what.slice(1)} ${changed.length ? 'of' : 'to'} "${name}" on ${cfg.name}?`,
       { modal: true, detail: `${warning}\n\n${items.map(sqlOf).join('\n')}` },
       'Apply',
     );
@@ -378,14 +507,17 @@ export function activate(ctx: vscode.ExtensionContext) {
     const secretName = /pass|pwd|secret|token|cred|salt|otp|auth|jwt|sess|(^|[^a-z])pin([^a-z]|$)|(api|private|access|signing|encryption)[ _.:-]?key/i;
     const hideName = (c: Change) => Object.values(c.key).some((v) => secretName.test(String(v))) || secretName.test(table);
     const logOf = (c: Change) =>
-      `UPDATE ${name} SET ${Object.entries(c.changes).map(([k, v]) => `${k} = ${redis ? (hideName(c) ? '***' : lit(v)) : SENSITIVE_COLUMN.test(k) ? '***' : lit(v)}`).join(', ')} WHERE ${Object.entries(c.key).map(([k, v]) => `${k} = ${redis ? lit(v) : SENSITIVE_COLUMN.test(k) ? '***' : lit(v)}`).join(' AND ')}`;
-    for (const i of savedIdx) actionLog.log(logOf(items[i]), '1 row updated', Date.now() - t0);
+      c.insert ? insertOf(c, true) : `UPDATE ${name} SET ${Object.entries(c.changes).map(([k, v]) => `${k} = ${redis ? (hideName(c) ? '***' : lit(v)) : SENSITIVE_COLUMN.test(k) ? '***' : lit(v)}`).join(', ')} WHERE ${Object.entries(c.key).map(([k, v]) => `${k} = ${redis ? lit(v) : SENSITIVE_COLUMN.test(k) ? '***' : lit(v)}`).join(' AND ')}`;
+    for (const i of savedIdx) actionLog.log(logOf(items[i]), items[i].insert ? '1 row added' : '1 row updated', Date.now() - t0);
     if (failure === undefined) {
       actionLog.log(`Saved ${items.length} row(s) of ${name}`, driver.atomicBatch ? 'Committed as one transaction' : 'Done', Date.now() - t0);
-      vscode.window.showInformationMessage(`${items.length} row(s) updated in "${name}".`);
+      const done = [changed.length && `${changed.length} row(s) updated`, added && `${added} row(s) added`].filter(Boolean).join(', ');
+      const before = res.rows.length;
       // show what is really stored
       const shown = await runSql(target, sqls, title, view);
       const bad = shown.find((b) => b.error);
+      const hidden = added && !bad && (shown[0]?.result?.rows.length ?? 0) < before + added;
+      vscode.window.showInformationMessage(`${done} in "${name}".${hidden ? ' The statement above the table does not read every new row, so some are not shown.' : ''}`);
       if (bad) {
         // the save worked; only showing the table again failed
         actionLog.log(`Refresh ${name}`, bad.error!, Date.now() - t0, false);
@@ -412,7 +544,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
     vscode.window.showErrorMessage(
       driver.atomicBatch
-        ? 'Nothing was saved (rolled back). Your changes are still in the grid. See Action Output for the reason.'
+        ? `Nothing was saved (rolled back). Your changes are still in the grid. ${actionLog.mask(failure)}`
         : `${savedIdx.length} of ${items.length} row(s) were saved before the problem. The others are still in the grid. See Action Output.`,
     );
     return committed;
@@ -532,6 +664,49 @@ export function activate(ctx: vscode.ExtensionContext) {
       const name = cfg.type === 'postgres' || cfg.type === 'sqlserver' ? displayName(n.table) : n.table;
       openInspector(host, cfg, { connectionId: cfg.id, database: n.database ?? '', table: n.table }, n.database ? `${n.database}.${name}` : name);
     }),
+    ...(['exportTable', 'importTable', 'exportDatabase', 'importSql'] as const).map((name) =>
+      vscode.commands.registerCommand(`dbConnect.${name}`, async (n?: DbNode) => {
+        const cfg = n?.connectionId ? await store.getWithPassword(n.connectionId) : undefined;
+        if (!cfg || n?.database === undefined) return;
+        const forTable = name === 'exportTable' || name === 'importTable';
+        if (forTable && !n.table) return;
+        // the page of a collection has Import and Export, with its filter
+        if (cfg.type === 'mongodb' && forTable) return openMongoBrowser(host, cfg, n.database, n.table!);
+        let driver;
+        try {
+          driver = await getDriver(cfg);
+        } catch {
+          return void vscode.window.showErrorMessage('Could not connect. See Action Output for details.');
+        }
+        const db = n.database;
+        if (cfg.type === 'mongodb') {
+          const open = () => driver.mongoDb!(db);
+          if (name === 'exportDatabase') return exportMongo(open, db);
+          if (await importMongo(open, db, cfg.name)) tree.refresh();
+          return;
+        }
+        if (cfg.type === 'redis') {
+          const open = () => driver.redisSession!(db);
+          if (name === 'exportTable' || name === 'exportDatabase') return exportRedis(open, db, n.table);
+          if (await importRedis(open, db, cfg.name)) tree.refresh();
+          return;
+        }
+        if (name === 'exportTable') return exportTable({ cfg, driver, db: n.database, table: n.table! });
+        if (name === 'exportDatabase') return exportDatabase(driver, n.database);
+        const changed = name === 'importTable' ? await importTable(cfg, driver, n.database, n.table!) : await importSql(cfg, driver, n.database, (s, fresh) => splitAt(s, cfg.type, fresh));
+        if (changed) tree.refresh();
+      }),
+    ),
+    ...(['importOnServer', 'exportOnServer', 'serverJobs'] as const).map((name) =>
+      vscode.commands.registerCommand(`dbConnect.${name}`, async (n?: DbNode) => {
+        const cfg = n?.connectionId ? await store.getWithPassword(n.connectionId) : undefined;
+        if (!cfg || n?.database === undefined) return;
+        const open = () => getDriver(cfg);
+        if (name === 'importOnServer') await importOnServer(cfg, open, n.database);
+        else if (name === 'exportOnServer') await exportOnServer(cfg, open, n.database);
+        else openServerJobs(cfg, open);
+      }),
+    ),
     vscode.commands.registerCommand('dbConnect.openRoutine', async (n?: DbNode) => {
       const oid = n?.pg?.oid;
       if (!n?.connectionId || n.database === undefined || !oid || !/^\d+$/.test(oid)) return;
@@ -636,18 +811,32 @@ const WORD = /[\w$\u0080-\uffff]/;
  */
 export function splitSql(text: string, type?: ConnectionConfig['type']): string[] {
   if (type === 'redis') return text.split(/\r\n|\n|\r/).map((l) => l.trim()).filter(Boolean);
+  return splitAt(text, type).map((p) => p.sql);
+}
+
+/** The same, with the end of each statement in `text`. `fresh`: the text starts at the beginning of a line. */
+export function splitAt(text: string, type?: ConnectionConfig['type'], fresh = true): Piece[] {
   const my = type === 'mysql' || type === 'mariadb';
   const pg = type === 'postgres';
   const ms = type === 'sqlserver';
   const ora = type === 'oracle';
   const mongo = type === 'mongodb';
-  const out: string[] = [];
+  const out: Piece[] = [];
   let cur = '';
+  let blank = true; // nothing but space in `cur`
   let block = false;
-  const flush = () => {
-    if (cur.trim()) out.push(cur.trim());
+  // PostgreSQL: a `;` inside ( ) or inside the BEGIN ATOMIC .. END of a routine does not end the statement
+  let parens = 0;
+  let begins = 0;
+  let words: string[] = [];
+  const name = /[\w$\u0080-\uffff]+/y;
+  const flush = (end: number) => {
+    if (cur.trim()) out.push({ sql: cur.trim(), end });
     cur = '';
+    blank = true;
     block = false;
+    parens = begins = 0;
+    words = [];
   };
   const blockStart = (rest: string) =>
     ms ? /^(declare|begin|if|while|create\s+(or\s+alter\s+)?(proc|procedure|function|trigger|view)|alter\s+(proc|procedure|function|trigger|view))\b/i.test(rest)
@@ -657,17 +846,17 @@ export function splitSql(text: string, type?: ConnectionConfig['type']): string[
   while (i < text.length) {
     const ch = text[i];
     const next = text[i + 1];
-    const lineStart = i === 0 || text[i - 1] === '\n';
+    const lineStart = i === 0 ? fresh : text[i - 1] === '\n';
     // a line with only "/" (Oracle) or GO (SQL Server) ends the statement
     if (lineStart && (ms || ora)) {
       const m = (ms ? /^[ \t]*GO(?:[ \t]+\d+)?[ \t]*(?:\r?\n|$)/i : /^[ \t]*\/[ \t]*(?:\r?\n|$)/).exec(text.slice(i, i + 200));
       if (m) {
-        flush();
         i += m[0].length;
+        flush(i);
         continue;
       }
     }
-    if (!cur.trim() && !/\s/.test(ch) && ch !== '-' && ch !== '/' && ch !== '#') block = blockStart(text.slice(i, i + 120));
+    if (blank && !/\s/.test(ch) && ch !== '-' && ch !== '/' && ch !== '#') block = blockStart(text.slice(i, i + 120));
     // comments
     if (ch === '-' && next === '-' && (!my || /^(\s|$)/.test(text[i + 2] ?? '')) && !mongo) {
       const end = text.indexOf('\n', i);
@@ -690,8 +879,10 @@ export function splitSql(text: string, type?: ConnectionConfig['type']): string[
         else if (text[j] === '*' && text[j + 1] === '/') { depth--; j += 2; }
         else j++;
       }
-      if (keep) cur += text.slice(i, j);
-      else cur += ' ';
+      if (keep) {
+        cur += text.slice(i, j);
+        blank = false;
+      } else cur += ' ';
       i = j;
       continue;
     }
@@ -702,6 +893,7 @@ export function splitSql(text: string, type?: ConnectionConfig['type']): string[
         const end = text.indexOf(m[0], i + m[0].length);
         const stop = end === -1 ? text.length : end + m[0].length;
         cur += text.slice(i, stop);
+        blank = false;
         i = stop;
         continue;
       }
@@ -715,6 +907,7 @@ export function splitSql(text: string, type?: ConnectionConfig['type']): string[
         else j++;
       }
       cur += text.slice(i, j);
+      blank = false;
       i = j;
       continue;
     }
@@ -724,6 +917,7 @@ export function splitSql(text: string, type?: ConnectionConfig['type']): string[
       const end = text.indexOf(close + "'", i + 2);
       const stop = end === -1 ? text.length : end + 2;
       cur += text.slice(i, stop);
+      blank = false;
       i = stop;
       continue;
     }
@@ -737,18 +931,36 @@ export function splitSql(text: string, type?: ConnectionConfig['type']): string[
         else j++;
       }
       cur += text.slice(i, Math.min(j, text.length));
+      blank = false;
       i = j;
       continue;
     }
-    if (ch === ';' && !block) {
-      flush();
+    if (pg && /[A-Za-z_\u0080-\uffff]/.test(ch)) {
+      name.lastIndex = i;
+      const word = name.exec(text)![0];
+      const w = word.length < 12 ? word.toLowerCase() : '';
+      if (words.length < 4) words.push(w);
+      if (words[0] === 'create' && /^(or replace )?(function|procedure)\b/.test(words.slice(1).join(' ')) && !parens) {
+        if (w === 'begin' || (w === 'case' && begins)) begins++;
+        else if (w === 'end' && begins) begins--;
+      }
+      cur += word;
+      blank = false;
+      i += word.length;
+      continue;
+    }
+    if (pg && ch === '(') parens++;
+    else if (pg && ch === ')' && parens) parens--;
+    if (ch === ';' && !block && !parens && !begins) {
       i++;
+      flush(i);
       continue;
     }
     cur += ch;
+    if (blank && !/\s/.test(ch)) blank = false;
     i++;
   }
-  flush();
+  flush(text.length);
   return out;
 }
 

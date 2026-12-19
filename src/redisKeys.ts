@@ -33,6 +33,8 @@ export type Send = (args: string[]) => Promise<unknown>;
 /** Sends commands on a connection of its own, so a MULTI left open in a query window is not touched. */
 export interface RedisSession {
   send: Send;
+  /** text comes back as bytes, and bytes can be sent */
+  raw(args: (string | Buffer)[]): Promise<unknown>;
   close(): Promise<void>;
 }
 

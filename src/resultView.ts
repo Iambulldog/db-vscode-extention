@@ -1,7 +1,11 @@
 import * as crypto from 'crypto';
+import * as fs from 'fs/promises';
 import * as vscode from 'vscode';
 import { actionLog } from './actionLog';
+import { CELL_MENU_CSS, CELL_MENU_HTML, cellMenuScript } from './cellMenu';
+import { COPY_STYLES, formatRows, parseRow, quote, textOf } from './cellTools';
 import { Assist, suggest } from './suggest';
+import type { Sort } from './tableQuery';
 import { QueryResult } from './types';
 
 let panel: vscode.WebviewPanel | undefined;
@@ -15,6 +19,12 @@ export interface EditContext {
   columns?: string[];
   /** columns that stay read-only (their value cannot be saved exactly) */
   locked?: string[];
+  /** a cell can be set to an SQL expression */
+  expressions?: boolean;
+  /** rows can be added, with values for these columns */
+  insert?: string[];
+  /** rows can be deleted */
+  remove?: boolean;
 }
 
 export interface ResultBlock {
@@ -27,10 +37,13 @@ export interface ResultBlock {
 }
 
 export interface CellEdit {
+  /** a number after the last row stands for a new row */
   row: number;
   col: number;
   /** null means SET NULL */
   value: string | null;
+  /** value is an SQL expression, not text */
+  fn?: boolean;
 }
 
 /** Resolves with the edits that were written, so the grid can mark them as saved. */
@@ -40,12 +53,104 @@ export type ApplyHandler = (block: number, edits: CellEdit[]) => Promise<CellEdi
 export interface SqlBox {
   sql: string;
   assist: Assist;
-  /** the user just ran it here, so typing continues in the box */
-  focus?: boolean;
-  run(sql: string): Promise<void>;
+  /** where the user was working, so typing continues there */
+  focus?: 'sql' | 'search';
+  /** search and sorting by a click on a column name; missing when the database does not support it here */
+  find?: { term: string; column: string; columns: string[]; sort?: Sort };
+  run(request: RunRequest): Promise<void>;
 }
 
-export function showResults(title: string, blocks: ResultBlock[], onApply?: ApplyHandler, box?: SqlBox) {
+export interface RunRequest {
+  sql: string;
+  /** text to search for, and the column ('' = all) */
+  term: string;
+  column: string;
+  /** the column name that was clicked */
+  sort?: string;
+}
+
+export interface GridExtras {
+  /** MySQL: a backslash inside quotes is an escape */
+  backslash?: boolean;
+  remove?(block: number, rows: number[]): Promise<void>;
+  export?(block: number): Promise<void>;
+}
+
+/** the row copied last, so pasting it keeps NULL and line breaks exactly */
+let copied: { text: string; cells: (string | null)[] } | undefined;
+const MAX_FILE = 1_000_000;
+/** new rows that can be added in one save */
+export const NEW_ROWS = 1000;
+
+interface CellMessage {
+  op?: string;
+  block: number;
+  rows: number[];
+  row: number;
+  col: number;
+  edits: CellEdit[];
+  style?: string;
+}
+
+/** Work of the right-click menu that needs the clipboard, a file or the database. */
+async function cellAction(m: CellMessage, blocks: ResultBlock[], view: vscode.Webview, more: GridExtras) {
+  const res = blocks[m.block]?.result;
+  if (!res || !Array.isArray(m.rows) || !Array.isArray(m.edits) || !m.rows.length || !m.rows.every((r) => Number.isInteger(r) && (res.rows[r] || (r >= 0 && !!blocks[m.block].edit?.insert && r < res.rows.length + NEW_ROWS)))) return;
+  const note = (text: string) => void view.postMessage({ type: 'note', text });
+  const fill = (cells: CellEdit[]) => void view.postMessage({ type: 'fill', block: m.block, cells });
+  const change = (row: number, col: number) => m.edits.find((e) => e.row === row && e.col === col);
+  // copy what the grid shows, so changes that are not saved yet are included
+  const value = (row: number, col: number) => {
+    const e = change(row, col);
+    return e ? e.value : textOf(res.rows[row]?.[res.columns[col]]);
+  };
+  const rows = [...new Set(m.rows)].sort((a, b) => a - b);
+  if (m.op === 'remove') return blocks[m.block].edit?.remove ? more.remove?.(m.block, rows) : undefined;
+  if (m.op === 'copy') {
+    const style = m.style && Object.prototype.hasOwnProperty.call(COPY_STYLES, m.style) ? COPY_STYLES[m.style] : undefined;
+    if (style) {
+      const cells = rows.map((r) => res.columns.map((_, c) => value(r, c)));
+      const text = formatRows(res.columns, cells, style, !!more.backslash);
+      await vscode.env.clipboard.writeText(text);
+      copied = cells.length === 1 ? { text, cells: cells[0] } : undefined;
+      return note(`${rows.length} row(s) copied.`);
+    }
+    if (res.columns[m.col] === undefined) return;
+    const v = value(m.row, m.col);
+    await vscode.env.clipboard.writeText(m.style === 'valueQuoted' ? quote(v, !!more.backslash) : v ?? 'NULL');
+    return note('Value copied.');
+  }
+  if (m.op === 'pasteRow') {
+    const text = await vscode.env.clipboard.readText();
+    if (!text) return note('The clipboard is empty.');
+    const cells = copied && copied.text === text ? copied.cells : parseRow(text, !!more.backslash);
+    if (cells.length !== res.columns.length) return note(`The copied row has ${cells.length} value(s), but this table has ${res.columns.length} columns. Nothing was pasted.`);
+    return fill(cells.map((v, col) => ({ row: m.row, col, value: v })));
+  }
+  if (res.columns[m.col] === undefined) return;
+  if (m.op === 'paste') return fill([{ row: m.row, col: m.col, value: await vscode.env.clipboard.readText() }]);
+  if (m.op === 'load') {
+    const uri = (await vscode.window.showOpenDialog({ canSelectMany: false, openLabel: 'Load' }))?.[0];
+    if (!uri) return;
+    if ((await fs.stat(uri.fsPath)).size > MAX_FILE) throw new Error('The file is larger than 1 MB, so it was not loaded.');
+    const data = await fs.readFile(uri.fsPath);
+    const text = data.toString('utf8');
+    if (text.includes('\0') || !Buffer.from(text, 'utf8').equals(data)) throw new Error('The file is not UTF-8 text, so it was not loaded.');
+    return fill([{ row: m.row, col: m.col, value: text }]);
+  }
+  if (m.op === 'save') {
+    const raw = res.rows[m.row]?.[res.columns[m.col]];
+    const binary = !change(m.row, m.col) && Buffer.isBuffer(raw);
+    const v = value(m.row, m.col);
+    if (v === null) return note('The value is NULL, so there is nothing to save.');
+    const uri = await vscode.window.showSaveDialog({ saveLabel: 'Save', defaultUri: vscode.Uri.file(`${res.columns[m.col].replace(/[^\w.-]/g, '_')}.${binary ? 'bin' : 'txt'}`) });
+    if (!uri) return;
+    await fs.writeFile(uri.fsPath, binary ? (raw as Buffer) : v);
+    return note('Value saved to the file.');
+  }
+}
+
+export function showResults(title: string, blocks: ResultBlock[], onApply?: ApplyHandler, box?: SqlBox, more: GridExtras = {}) {
   if (!panel) {
     panel = vscode.window.createWebviewPanel(
       'dbConnect.results',
@@ -64,12 +169,25 @@ export function showResults(title: string, blocks: ResultBlock[], onApply?: Appl
   }
   listener?.dispose();
   const view = panel.webview;
-  listener = view.onDidReceiveMessage(async (m: { type: string; block: number; edits: CellEdit[]; sql?: unknown }) => {
+  listener = view.onDidReceiveMessage(async (m: { type: string; block: number; edits: CellEdit[]; sql?: unknown; term?: unknown; column?: unknown; sort?: unknown }) => {
     if (m?.type === 'run' && box) {
       try {
-        if (typeof m.sql === 'string' && m.sql.trim() && m.sql.length <= 1_000_000) await box.run(m.sql);
+        const text = (v: unknown, max: number) => (typeof v === 'string' && v.length <= max ? v : '');
+        const sql = text(m.sql, 1_000_000);
+        if (sql.trim()) await box.run({ sql, term: text(m.term, 1000), column: text(m.column, 1000), sort: text(m.sort, 1000) || undefined });
+      } catch (e) {
+        void view.postMessage({ type: 'note', text: actionLog.mask((e as Error).message) });
       } finally {
         void view.postMessage({ type: 'idle' });
+      }
+      return;
+    }
+    if (m?.type === 'cell' || m?.type === 'export') {
+      try {
+        if (m.type === 'cell') await cellAction(m as unknown as CellMessage, blocks, view, more);
+        else if (blocks[m.block]?.result?.columns.length) await more.export?.(m.block);
+      } catch (e) {
+        void vscode.window.showErrorMessage(actionLog.mask((e as Error).message));
       }
       return;
     }
@@ -108,6 +226,9 @@ function cell(v: unknown): string {
   return esc(String(v));
 }
 
+/** a cell of a new row that was not filled in: the database uses its default */
+const UNSET_HTML = '<span class="null">default</span>';
+
 /** Safe inside a script element: "<" could otherwise close it. */
 const json = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
@@ -121,7 +242,14 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox)
       if (!r.columns.length) {
         return `<section>${head}<div class="meta">${r.affectedRows ?? 0} row(s) affected · ${r.durationMs} ms</div></section>`;
       }
-      const th = r.columns.map((c) => `<th>${esc(c)}</th>`).join('');
+      const find = box?.find;
+      const th = r.columns
+        .map((c) => {
+          if (!find) return `<th>${esc(c)}</th>`;
+          const on = find.sort?.column === c ? (find.sort.desc ? 'descending' : 'ascending') : 'none';
+          return `<th class="sort" tabindex="0" aria-sort="${on}" title="Click to sort">${esc(c)}</th>`;
+        })
+        .join('');
       const ed = b.edit;
       const canEdit = (c: string) => !!ed && !ed.keys.includes(c) && !ed.locked?.includes(c) && (!ed.columns || ed.columns.includes(c));
       const rows = r.rows
@@ -136,14 +264,19 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox)
               .join('')}</tr>`,
         )
         .join('');
+      const blank = ed?.insert
+        ? `<tr class="new"><td class="idx" title="New row">+</td>${r.columns
+            .map((c, ci) => (ed.insert!.includes(c) ? `<td class="ed" data-new="1" data-r="${r.rows.length}" data-c="${ci}">${UNSET_HTML}</td>` : '<td></td>'))
+            .join('')}</tr>`
+        : '';
       const bar = b.readOnlyReason
         ? `<div class="bar ro">🔒 Read-only: ${esc(b.readOnlyReason)}</div>`
         : ed
-        ? `<div class="bar" data-b="${bi}"><span class="hint">Double-click a cell to edit · right-click to set NULL · nothing is saved until you confirm</span>
-            <button class="apply primary" hidden></button><button class="discard" hidden>Discard</button></div>`
+        ? `<div class="bar" data-b="${bi}"><span class="hint">Double-click a cell to edit · right-click for more · nothing is saved until you confirm</span>
+            ${ed.insert ? '<button class="addrow">Add row</button>' : ''}<button class="apply primary" hidden></button><button class="discard" hidden>Discard</button></div>`
         : '';
-      return `<section data-b="${bi}">${head}<div class="meta">${r.rows.length} row(s) · ${r.durationMs} ms</div>${bar}
-        <div class="grid"><table><thead><tr><th class="idx">#</th>${th}</tr></thead><tbody>${rows}</tbody></table></div></section>`;
+      return `<section data-b="${bi}">${head}<div class="meta">${r.rows.length} row(s) · ${r.durationMs} ms <button class="export" title="Save these rows to a file">Export…</button></div>${bar}
+        <div class="grid"><table><thead><tr><th class="idx">#</th>${th}</tr></thead><tbody>${rows}${blank}</tbody></table></div></section>`;
     })
     .join('');
   return `<!DOCTYPE html><html><head><meta charset="UTF-8">
@@ -152,7 +285,7 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox)
   body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); padding: 8px 12px; }
   section { margin-bottom: 20px; }
   .sql { font-family: var(--vscode-editor-font-family); font-size: 12px; opacity: .75; white-space: pre-wrap; margin-bottom: 4px; }
-  .meta { font-size: 12px; opacity: .7; margin-bottom: 6px; }
+  .meta { font-size: 12px; opacity: .8; margin-bottom: 6px; } .meta button { margin-left: 8px; padding: 1px 9px; font-size: 11px; }
   .error { color: var(--vscode-errorForeground); background: var(--vscode-inputValidation-errorBackground); padding: 8px; border-radius: 4px; white-space: pre-wrap; }
   .grid { overflow: auto; max-height: 75vh; border: 1px solid var(--vscode-panel-border); }
   table { border-collapse: collapse; font-family: var(--vscode-editor-font-family); font-size: 12px; }
@@ -169,6 +302,11 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox)
   button.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
   button[hidden] { display: none; }
   button:disabled { opacity: .5; cursor: default; }
+  th.sort { cursor: pointer; } th.sort:hover, th.sort:focus-visible { text-decoration: underline; }
+  th[aria-sort=ascending]::after { content: ' ▲'; font-size: 9px; } th[aria-sort=descending]::after { content: ' ▼'; font-size: 9px; }
+  #find { display: flex; gap: 8px; margin-top: 8px; } #find input { flex: 0 1 340px; } #find select { max-width: 200px; }
+  #find input, #find select { font: inherit; font-size: 12px; padding: 3px 7px; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 3px; }
+  tr.new td { border-top-style: dashed; }
   td.ed { cursor: cell; }
   td.dirty { background: var(--vscode-diffEditor-insertedTextBackground, rgba(80,200,120,.25)) !important; outline: 1px solid var(--vscode-focusBorder); }
   td input { width: 100%; box-sizing: border-box; font: inherit; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-focusBorder); }
@@ -178,70 +316,90 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox)
   #sql:focus { outline: 1px solid var(--vscode-focusBorder); }
   #tools { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
 ${SUGGEST_CSS}
+${CELL_MENU_CSS}
 </style></head><body>${box ? `<div id="box"><textarea id="sql" spellcheck="false" autocomplete="off" aria-label="Statement">${'\n'}${esc(box.sql)}</textarea>
-<div id="tools"><button id="run" class="primary">Run</button><span class="hint" id="boxhint">${BOX_HINT}</span></div></div>` : ''}${body || '<p>No statements.</p>'}
+<div id="tools"><button id="run" class="primary">Run</button><span class="hint" id="boxhint">${BOX_HINT}</span></div>${box.find ? findBar(box.find) : ''}</div>` : ''}${body || '<p>No statements.</p>'}${CELL_MENU_HTML}
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
+  const UNSET_HTML = ${json(UNSET_HTML)};
   const NULL_HTML = '<span class="null">NULL</span>';
   const pending = new Map(); // block -> Map("r|c" -> {value, td})
   const sec = (el) => el.closest('section');
   const refresh = (s) => {
-    const n = (pending.get(s.dataset.b) || new Map()).size;
+    const all = [...(pending.get(s.dataset.b) || new Map()).values()], n = all.length;
+    const added = new Set(all.filter((x) => x.isNew).map((x) => x.row)).size, edits = all.filter((x) => !x.isNew).length;
     const a = s.querySelector('.apply'), d = s.querySelector('.discard');
     if (!a) return;
     a.hidden = d.hidden = n === 0;
-    a.textContent = 'Apply ' + n + ' change' + (n === 1 ? '' : 's') + '…';
+    a.textContent = 'Apply ' + [edits && edits + ' change' + (edits === 1 ? '' : 's'), added && added + ' new row' + (added === 1 ? '' : 's')].filter(Boolean).join(' + ') + '…';
   };
-  const setCell = (td, value) => { // value null => NULL
-    if (value === null) td.innerHTML = NULL_HTML; else td.textContent = value;
+  const setCell = (td, value) => { // value null => NULL, undefined => not filled in
+    if (value === undefined) td.innerHTML = UNSET_HTML; else if (value === null) td.innerHTML = NULL_HTML; else td.textContent = value;
   };
   const original = (td) => {
+    if (td.dataset.new) return undefined;
     if (!('orig' in td.dataset)) td.dataset.orig = td.dataset.null === '1' ? '@@NULL@@' : td.textContent;
     return td.dataset.orig === '@@NULL@@' ? null : td.dataset.orig;
   };
-  const record = (td, value) => {
+  const record = (td, value, fn) => {
     const s = sec(td); const b = s.dataset.b;
     if (!pending.has(b)) pending.set(b, new Map());
     const key = td.dataset.r + '|' + td.dataset.c;
-    if (value === original(td)) { pending.get(b).delete(key); td.classList.remove('dirty'); }
-    else { pending.get(b).set(key, { row: +td.dataset.r, col: +td.dataset.c, value }); td.classList.add('dirty'); }
-    setCell(td, value);
-    td.dataset.cur = value === null ? '@@NULL@@' : value;
+    if (!fn && value === original(td)) { pending.get(b).delete(key); td.classList.remove('dirty'); }
+    else { pending.get(b).set(key, { row: +td.dataset.r, col: +td.dataset.c, value, ...(fn ? { fn: true } : {}), isNew: !!td.dataset.new }); td.classList.add('dirty'); }
+    setCell(td, value); td.classList.toggle('fn', !!fn);
+    if (fn) td.dataset.fn = value; else delete td.dataset.fn;
+    if (value === undefined) delete td.dataset.cur; else td.dataset.cur = value === null ? '@@NULL@@' : value;
+    // a new row was started: offer the next one
+    const tr = td.parentElement;
+    if (td.dataset.new && value !== undefined && !tr.nextElementSibling) {
+      const next = tr.cloneNode(true);
+      next.querySelectorAll('td.ed').forEach((x) => { x.className = 'ed'; x.dataset.r = +td.dataset.r + 1; delete x.dataset.cur; delete x.dataset.fn; setCell(x, undefined); });
+      tr.after(next);
+    }
     refresh(s);
   };
   const current = (td) => 'cur' in td.dataset ? (td.dataset.cur === '@@NULL@@' ? null : td.dataset.cur) : original(td);
-  document.addEventListener('dblclick', (e) => {
-    const td = e.target.closest && e.target.closest('td.ed');
+  const startEdit = (td) => {
     if (!td || td.querySelector('input')) return;
     const cur = current(td);
+    // a one-line box would drop the line breaks
+    if (td.dataset.fn || (cur != null && /[\\r\\n]/.test(cur))) return openEditor(td, !!td.dataset.fn);
     const input = document.createElement('input');
-    input.value = cur === null ? '' : cur;
+    input.value = cur == null ? '' : cur;
     td.textContent = ''; td.appendChild(input); input.focus(); input.select();
     let done = false;
     const finish = (save) => {
       if (done) return; done = true;
       // an empty box over a NULL cell means nothing was typed
-      if (save && !(cur === null && input.value === '')) record(td, input.value); else setCell(td, cur);
+      if (save && !(cur == null && input.value === '')) record(td, input.value); else setCell(td, cur);
     };
-    input.addEventListener('keydown', (k) => { if (k.key === 'Enter') finish(true); else if (k.key === 'Escape') finish(false); });
+    input.addEventListener('keydown', (k) => { if (k.key === 'Enter') finish(true); else if (k.key === 'Escape') finish(false);
+      else if (k.key === 'Tab') {
+        k.preventDefault(); finish(true);
+        const all = [...td.parentElement.querySelectorAll('td.ed')], next = all[all.indexOf(td) + (k.shiftKey ? -1 : 1)];
+        if (next) startEdit(next);
+      } });
     input.addEventListener('blur', () => finish(true));
-  });
-  document.addEventListener('contextmenu', (e) => {
-    const td = e.target.closest && e.target.closest('td.ed');
-    if (!td) return;
-    e.preventDefault();
-    record(td, null);
-  });
+    input.finish = finish;
+  };
+  document.addEventListener('dblclick', (e) => startEdit(e.target.closest && e.target.closest('td.ed')));
   document.addEventListener('click', (e) => {
     const s = e.target.closest && e.target.closest('section'); if (!s) return;
     const b = s.dataset.b;
-    if (e.target.classList.contains('apply')) {
-      const edits = [...(pending.get(b) || new Map()).values()].map((x) => ({ row: x.row, col: x.col, value: x.value }));
+    if (e.target.classList.contains('export')) return vscode.postMessage({ type: 'export', block: +b });
+    if (e.target.classList.contains('addrow')) {
+      // the last row is always an empty one
+      const tr = s.querySelector('tbody tr.new:last-child'), td = tr && tr.querySelector('td.ed'); if (!td) return;
+      tr.scrollIntoView({ block: 'nearest' }); startEdit(td);
+    } else if (e.target.classList.contains('apply')) {
+      const edits = editsOf(b);
       if (!edits.length) return;
       document.querySelectorAll('button').forEach((x) => x.disabled = true);
       vscode.postMessage({ type: 'apply', block: +b, edits });
     } else if (e.target.classList.contains('discard')) {
-      s.querySelectorAll('td.dirty').forEach((td) => { setCell(td, original(td)); td.classList.remove('dirty'); delete td.dataset.cur; });
+      s.querySelectorAll('td.dirty').forEach((td) => { setCell(td, original(td)); td.classList.remove('dirty', 'fn'); delete td.dataset.cur; delete td.dataset.fn; });
+      [...s.querySelectorAll('tr.new')].slice(1).forEach((tr) => tr.remove());
       pending.delete(b); refresh(s);
     }
   });
@@ -254,14 +412,19 @@ ${SUGGEST_CSS}
         const td = s.querySelector('td.ed[data-r="' + c.row + '"][data-c="' + c.col + '"]'); if (!td) continue;
         td.dataset.orig = c.value === null ? '@@NULL@@' : c.value;
         td.dataset.null = c.value === null ? '1' : '0';
-        delete td.dataset.cur; td.classList.remove('dirty');
+        delete td.dataset.cur; delete td.dataset.fn; td.classList.remove('dirty', 'fn');
         if (map) map.delete(c.row + '|' + c.col);
       }
       refresh(s);
     }
   });
+${cellMenuScript(json(blocks.map((b) => ({ fn: !!b.edit?.expressions, remove: !!b.edit?.remove }))))}
 </script>${box ? `<script nonce="${nonce}">${boxScript(box)}</script>` : ''}</body></html>`;
 }
+
+const findBar = (f: NonNullable<SqlBox['find']>) => `<div id="find" role="search"><input id="term" placeholder="Search the whole table" aria-label="Search" maxlength="1000" value="${esc(f.term)}">
+<select id="incol" aria-label="Search in"><option value="">All columns</option>${f.columns.map((c) => `<option value="${esc(c)}"${c === f.column ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select>
+<button id="dofind">Search</button>${f.term ? '<button id="unfind">Clear search</button>' : ''}</div>`;
 
 const BOX_HINT = 'Cmd/Ctrl+Enter runs · Ctrl+Space or Alt+Space suggests · Tab accepts';
 
@@ -342,17 +505,28 @@ function boxScript(box: SqlBox) {
 (() => {
   ${suggestScript()}
   const ta = document.getElementById('sql'), hint = document.getElementById('boxhint');
-  const run = () => {
+  const term = document.getElementById('term'), incol = document.getElementById('incol');
+  const run = (sort) => {
     if (document.getElementById('run').disabled) return;
     if (document.querySelector('td.dirty')) { hint.textContent = 'You have changes that are not saved. Apply or discard them first.'; return; }
     if (!ta.value.trim()) return;
     hint.textContent = 'Running…';
     document.querySelectorAll('button').forEach((b) => b.disabled = true);
-    vscode.postMessage({ type: 'run', sql: ta.value });
+    vscode.postMessage({ type: 'run', sql: ta.value, term: term ? term.value : '', column: incol ? incol.value : '', sort });
   };
-  document.getElementById('run').onclick = run;
-  attachSuggest(ta, ${json(box.assist)}, run);
+  document.getElementById('run').onclick = () => run();
+  attachSuggest(ta, ${json(box.assist)}, () => run());
+  if (term) {
+    document.getElementById('dofind').onclick = () => run();
+    term.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); run(); } });
+    incol.onchange = () => { if (term.value) run(); };
+    const un = document.getElementById('unfind'); if (un) un.onclick = () => { term.value = ''; run(); };
+    for (const th of document.querySelectorAll('th.sort')) {
+      th.onclick = () => run(th.textContent);
+      th.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); run(th.textContent); } };
+    }
+  }
   window.addEventListener('message', (e) => { if (e.data.type === 'idle') hint.textContent = ${json(BOX_HINT)}; });
-  ${box.focus ? 'ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);' : ''}
+  ${box.focus === 'sql' ? 'ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);' : box.focus === 'search' ? 'if (term) { term.focus(); term.select(); }' : ''}
 })();`;
 }

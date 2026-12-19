@@ -92,6 +92,23 @@ export function openMongoBrowser(host: Host, cfg: ConnectionConfig, db: string, 
       host.changed();
       return r.insertedCount;
     },
+    import: async (_a, log) => {
+      const uri = (await vscode.window.showOpenDialog({ canSelectMany: false, openLabel: 'Import', filters: { JSON: ['json'] } }))?.[0];
+      if (!uri) return false;
+      if ((await fs.promises.stat(uri.fsPath)).size > 100 * 1024 * 1024) throw new Error('The file is larger than 100 MB. Split it first.');
+      const list = parseDocuments((await fs.promises.readFile(uri.fsPath, 'utf8')).replace(/^\ufeff/, ''));
+      if (!(await confirm(`Import ${list.length} document(s) into "${name}"?`, `${where}\n\nIf one fails, for example because its _id already exists, the ones before it stay imported.`, 'Import'))) return false;
+      const { col } = await open();
+      let n = 0;
+      try {
+        for (; n < list.length; n += 1000) await col.insertMany(list.slice(n, n + 1000));
+      } catch (e) {
+        throw new Error(`${n + ((e as { insertedCount?: number }).insertedCount ?? 0)} of ${list.length} document(s) were imported before the problem: ${(e as Error).message}`);
+      }
+      log(`Import into ${name}`, `${list.length} document(s) inserted`);
+      void vscode.window.showInformationMessage(`${list.length} document(s) imported into "${name}".`);
+      return true;
+    },
     remove: async (a, log) => {
       const x = doc(a);
       if (!(await confirm(`Delete this document from "${name}"?`, `${where}\n\n_id: ${about(x)}\n\nThis cannot be undone.`, 'Delete'))) return false;
@@ -281,7 +298,7 @@ const HTML = `
 <section id="p-Documents"><div class="q"><div class="field"><textarea id="filter" rows="1" spellcheck="false" placeholder="Filter, for example { status: 'paid' }" aria-label="Filter"></textarea></div>
   <button class="primary" id="find">Find</button><button id="reset">Reset</button><button id="explain">Explain</button><button id="opt" aria-expanded="false">Options</button></div>
   <div class="opts" id="opts" hidden><label for="project">Fields</label><div class="field"><textarea id="project" rows="1" spellcheck="false" placeholder="{ name: 1 }"></textarea></div><label for="sort">Sort</label><div class="field"><textarea id="sort" rows="1" spellcheck="false" placeholder="{ created_at: -1 }"></textarea></div></div>
-  <div class="row"><button class="primary" id="add">Add…</button><button id="export">Export…</button><button id="umany">Update matching…</button><button id="dmany">Delete matching…</button>
+  <div class="row"><button class="primary" id="add">Add…</button><button id="import">Import…</button><button id="export">Export…</button><button id="umany">Update matching…</button><button id="dmany">Delete matching…</button>
     <span class="push note" id="range" style="margin-bottom:0"></span><button id="prev" title="Previous page" aria-label="Previous page">‹</button><button id="next" title="Next page" aria-label="Next page">›</button>
     <select id="limit" aria-label="Documents per page"></select><select id="mode" aria-label="View"><option value="tree">Fields</option><option value="json">JSON</option></select></div>
   <div id="plan" hidden></div><div id="docs"></div></section>
@@ -349,6 +366,7 @@ $('limit').onchange = () => find(0); $('mode').onchange = draw;
 $('opt').onclick = () => { $('opts').hidden = !$('opts').hidden; $('opt').setAttribute('aria-expanded', !$('opts').hidden); };
 const typed = () => ({ filter: $('filter').value, project: $('project').value, sort: $('sort').value });
 $('explain').onclick = () => busy($('explain'), async () => { const r = await call('explain', typed()); $('plan').replaceChildren(el('dl', { className: 'doc' }, ...r.pairs.flatMap(([k, v]) => [el('dt', { textContent: k }), el('dd', { textContent: v })]))); $('plan').hidden = false; });
+$('import').onclick = () => busy($('import'), async () => { if (await call('import', {})) await find(0); });
 $('export').onclick = () => busy($('export'), () => call('export', typed()));
 const add = (text) => ask('Add document', [{ id: 'text', label: 'One document, or a list of documents. Without _id a new one is made.', big: true, value: text }], async (v) => { await call('insert', { text: v.text }); await find(skip); });
 $('add').onclick = () => add('{\\n  \\n}');

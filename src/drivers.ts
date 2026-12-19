@@ -6,6 +6,8 @@ import { openTunnel, Tunnel } from './tunnel';
 import { MssqlDriver, OracleDriver, RedisDriver } from './moreDrivers';
 import * as tls from 'tls';
 import * as net from 'net';
+import { SqlExpr } from './cellTools';
+import { MysqlTransfer, PgTransfer, Transfer } from './transfer';
 import { BatchError, EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
 import { displayName, splitName } from './names';
 import { tableName } from './pgTree';
@@ -49,6 +51,10 @@ export interface Driver {
     key: Record<string, unknown>,
     changes: Record<string, unknown>,
   ): Promise<number>;
+  /** a separate connection for export and import */
+  transfer?(database: string): Promise<Transfer>;
+  /** delete the rows with these keys: all of them or none */
+  deleteRows?(database: string, table: string, keys: Record<string, unknown>[]): Promise<void>;
   /** change the structure with one statement, on its own connection (ALTER commits whatever is open on the connection it runs on) */
   runDdl?(database: string, sql: string): Promise<void>;
   /** Redis only: a separate connection for the key browser */
@@ -193,6 +199,24 @@ class MysqlDriver implements Driver {
     return { keys: keys.map((k) => k.name) };
   }
   async updateRows(db: string, t: string, items: RowUpdate[]) {
+    await this.write(items, (i, w) => (i.insert ? this.insertRow(db, t, i.changes, w) : this.updateRow(db, t, i.key, i.changes, w)));
+  }
+  async deleteRows(db: string, t: string, keys: Record<string, unknown>[]) {
+    await this.write(keys, async (key, w) => {
+      const ks = Object.keys(key);
+      const [r] = await w.query(`DELETE FROM ${this.quoteTable(t, db)} WHERE ${ks.map((k) => this.quoteIdent(k) + ' = ?').join(' AND ')}`, ks.map((k) => key[k]));
+      return (r as mysql.ResultSetHeader).affectedRows;
+    });
+  }
+  async transfer(): Promise<Transfer> {
+    return new MysqlTransfer(await this.create(), () => this.create());
+  }
+  private async insertRow(db: string, t: string, values: Record<string, unknown>, w: mysql.Connection) {
+    const cs = Object.keys(values);
+    const [r] = await w.query(`INSERT INTO ${this.quoteTable(t, db)} (${cs.map((c) => this.quoteIdent(c)).join(', ')}) VALUES (${cs.map(() => '?').join(', ')})`, cs.map((c) => values[c]));
+    return (r as mysql.ResultSetHeader).affectedRows;
+  }
+  private async write<T>(items: T[], run: (item: T, w: mysql.Connection) => Promise<number>) {
     // a separate connection: a transaction the user left open on the main one is not touched or committed
     const w = await this.create();
     try {
@@ -200,7 +224,7 @@ class MysqlDriver implements Driver {
       await w.query('SET SESSION innodb_lock_wait_timeout = 10, SESSION lock_wait_timeout = 10');
       await transact(items, {
         begin: async () => void (await w.query('START TRANSACTION')),
-        run: (i) => this.updateRow(db, t, i.key, i.changes, w),
+        run: (i) => run(i, w),
         commit: async () => void (await w.query('COMMIT')),
         rollback: async () => void (await w.query('ROLLBACK')),
       });
@@ -382,6 +406,26 @@ class PostgresDriver implements Driver {
     return { keys: keys.map((k) => k.name) };
   }
   async updateRows(db: string, t: string, items: RowUpdate[]) {
+    await this.write(db, items, (i, w) => (i.insert ? this.insertRow(t, i.changes, w) : this.updateRow(db, t, i.key, i.changes, w)));
+  }
+  async deleteRows(db: string, t: string, keys: Record<string, unknown>[]) {
+    await this.write(db, keys, async (key, w) => {
+      const ks = Object.keys(key);
+      const r = await w.query(`DELETE FROM ${this.quoteTable(t)} WHERE ${ks.map((k, i) => `${this.quoteIdent(k)} = $${i + 1}`).join(' AND ')}`, ks.map((k) => key[k]));
+      return r.rowCount ?? 0;
+    });
+  }
+  async transfer(db: string): Promise<Transfer> {
+    return new PgTransfer(await this.make(db), () => this.make(db));
+  }
+  private async insertRow(t: string, values: Record<string, unknown>, w: PgClient) {
+    const cs = Object.keys(values);
+    const params: unknown[] = [];
+    const list = cs.map((c) => { const v = values[c]; return v instanceof SqlExpr ? v.sql : `$${params.push(v)}`; });
+    const r = await w.query(`INSERT INTO ${this.quoteTable(t)} (${cs.map((c) => this.quoteIdent(c)).join(', ')}) VALUES (${list.join(', ')})`, params);
+    return r.rowCount ?? 0;
+  }
+  private async write<T>(db: string, items: T[], run: (item: T, w: PgClient) => Promise<number>) {
     // a separate connection: a transaction the user left open on the main one is not touched or committed
     const w = await this.make(db);
     try {
@@ -390,7 +434,7 @@ class PostgresDriver implements Driver {
           await w.query('BEGIN');
           await w.query("SET LOCAL lock_timeout = '10s'");
         },
-        run: (i) => this.updateRow(db, t, i.key, i.changes, w),
+        run: (i) => run(i, w),
         commit: async () => void (await w.query('COMMIT')),
         rollback: async () => void (await w.query('ROLLBACK')),
       });
@@ -402,8 +446,10 @@ class PostgresDriver implements Driver {
     const c = client ?? (await this.use(db));
     const ks = Object.keys(key);
     const cs = Object.keys(changes);
-    const sql = `UPDATE ${this.quoteTable(t)} SET ${cs.map((x, i) => `${this.quoteIdent(x)} = $${i + 1}`).join(', ')} WHERE ${ks.map((x, i) => `${this.quoteIdent(x)} = $${cs.length + i + 1}`).join(' AND ')}`;
-    const r = await c.query(sql, [...cs.map((x) => changes[x]), ...ks.map((x) => key[x])]);
+    const params: unknown[] = [];
+    const put = (v: unknown) => (v instanceof SqlExpr ? v.sql : `$${params.push(v)}`);
+    const sql = `UPDATE ${this.quoteTable(t)} SET ${cs.map((x) => `${this.quoteIdent(x)} = ${put(changes[x])}`).join(', ')} WHERE ${ks.map((x) => `${this.quoteIdent(x)} = ${put(key[x])}`).join(' AND ')}`;
+    const r = await c.query(sql, params);
     return r.rowCount ?? 0;
   }
   quoteIdent(n: string) {
@@ -656,6 +702,14 @@ class TunneledDriver implements Driver {
   editInfo(db: string, t: string) { return this.d.editInfo(db, t); }
   updateRows(db: string, t: string, items: RowUpdate[]) { return this.d.updateRows(db, t, items); }
   updateRow(db: string, t: string, k: Record<string, unknown>, c: Record<string, unknown>) { return this.d.updateRow(db, t, k, c); }
+  async transfer(db: string) {
+    if (!this.d.transfer) throw new Error('This database has no export or import here.');
+    return this.d.transfer(db);
+  }
+  async deleteRows(db: string, t: string, keys: Record<string, unknown>[]) {
+    if (!this.d.deleteRows) throw new Error('Rows of this database cannot be deleted here.');
+    await this.d.deleteRows(db, t, keys);
+  }
   async runDdl(db: string, sql: string) {
     if (!this.d.runDdl) throw new Error('This database cannot be changed here.');
     await this.d.runDdl(db, sql);
@@ -690,7 +744,7 @@ function createPlainDriver(cfg: ConnectionConfig): Driver {
 /** One connection holds one current database, so calls must not overlap. */
 function serialize(d: Driver): Driver {
   let tail: Promise<unknown> = Promise.resolve();
-  const queued = new Set(['version', 'databases', 'tables', 'columns', 'query', 'editInfo', 'updateRow', 'updateRows']);
+  const queued = new Set(['version', 'databases', 'tables', 'columns', 'query', 'editInfo', 'updateRow', 'updateRows', 'deleteRows']);
   return new Proxy(d, {
     get(target, prop) {
       const v = Reflect.get(target, prop, target);

@@ -37,13 +37,73 @@ Changing the **Server Type** tab in the connect form switches the default port a
 - **Action Output** panel: see [Action Output](#action-output).
 - **Update check:** on startup the extension checks GitHub Releases for a newer version (see [Updates](#updates)).
 
+## Export and import
+
+| | One table | Whole database | Import |
+|---|---|---|---|
+| MySQL, MariaDB, PostgreSQL | CSV, JSON, SQL | SQL: structure, data or both | CSV or JSON into a table; SQL file into a database |
+| SQL Server, Oracle | CSV, JSON, SQL | SQL: structure, data or both | CSV or JSON into a table; SQL file into a database |
+| MongoDB | JSON, with the filter of the page | JSON: documents, indexes and options | JSON into a collection or a database |
+| Redis | JSON, one key | JSON, all keys with their time limits | JSON into a database |
+
+- **Right-click a table:** **Export Data…** and **Import Data…**. For MongoDB this opens the collection, where both buttons are.
+- **Right-click a database:** **Export Database…** and **Import File into Database…**.
+- **Export…** above a result saves the rows shown. For a table you can also choose all rows; on MySQL, MariaDB and PostgreSQL your filter, search and order are kept.
+- **CSV for Excel** is the same file with a mark that makes Excel read Thai and other languages correctly.
+
+**CSV and JSON import**
+
+- The first line of a CSV file must hold the column names. Columns that the table does not have are ignored, and you see the list before anything is written.
+- An empty cell is `NULL`; `""` is empty text. The file must be UTF-8.
+- All rows are imported in one transaction. If one row fails, nothing is imported.
+- On MySQL, MariaDB and PostgreSQL you choose what happens to rows whose key already exists: stop, skip or update.
+- JSON cannot tell a JSON `null` value from an SQL `NULL`. Use CSV or SQL when that matters.
+
+**SQL files**
+
+- You see how many statements there are, and which ones delete or change things, before the file runs.
+- On PostgreSQL a file without its own `BEGIN`/`COMMIT` is saved completely or not at all. On the other databases the statements before an error stay.
+- A file from `pg_dump` must be made with `--inserts`, without the lines that start with a backslash.
+- Each exported database file says in its first line what it does not include, such as users and permissions. It is not a replacement for the backup tool of your server.
+- SQL and CSV files of any size can be imported; they are read in parts. One statement in an SQL file can have 256 MB at most, and your server may allow less (`max_allowed_packet` on MySQL). JSON files can have 100 MB.
+
+## Large databases: run on the server
+
+For a database of many gigabytes, let the server do the work. No commands to type and no `tmux` needed: the work goes on when you close VS Code or lose the connection.
+
+Available for MySQL, MariaDB and PostgreSQL connections with **Use SSH tunnel** turned on. Right-click a database:
+
+- **Import on Server…** takes a file from your computer, or one that is already on the server. A file from your computer is sent first; if that breaks off, choose the same file again and it continues. Keep VS Code open until the file has arrived.
+- **Export on Server…** writes a compressed file on the server (`.sql.gz`, or the `pg_dump` custom format for PostgreSQL). You can download it or import it again from the same menu.
+- **Server Jobs** shows the progress and the log, and lets you stop a job, download an export or delete old files.
+
+Good to know:
+
+- The server needs `mysql` and `mysqldump`, or `psql`, `pg_dump` and `pg_restore`: on the server itself, or in the Docker container of the database. Your SSH user must be allowed to use `docker` for that. DB Connect logs in with them first and checks that it is the same database server as in the sidebar.
+- Accepted files: `.sql`, `.sql.gz`, `.sql.zst`, and for PostgreSQL also files and folders from `pg_dump`.
+- A PostgreSQL script is saved completely or not at all. With MySQL, and with files from `pg_dump -Fc` or `-Fd`, what was imported before an error stays.
+- MySQL imports run over one connection and cannot continue after an error. For very large MySQL databases MySQL Shell is faster.
+- The percentage is shown on Linux servers. With SSL on, the connection on the server is encrypted but the certificate is not checked.
+- Files are kept in `~/.dbconnect` on the server, readable only by your SSH user. The database password is never written there.
+
+## Sorting and searching a table
+
+On MySQL, MariaDB and PostgreSQL, in a table opened from the sidebar:
+
+- **Sort:** click a column name. The first click sorts ascending, the second descending, the third removes the order. The `ORDER BY` in the statement box changes with it.
+- **Search:** type in the search box and press **Enter**. It finds rows that contain the text, in all columns or in the one you choose. Upper and lower case are treated the same. Binary columns are not searched.
+
+Both run on the server, so they cover the whole table and not only the rows on screen. A search cannot use an index, so it can take long on a very large table; add a `WHERE` in the statement box to narrow it first. Both need a statement that reads all columns of the table, with only `WHERE`, `ORDER BY` or `LIMIT`. Apply or discard your changes before you sort or search.
+
 ## Editing rows
 
 1. Open a table from the sidebar.
 2. Double-click a cell and type the new value.
-3. Right-click a cell and choose **Set NULL** to store `NULL`.
+3. Right-click a cell and choose **Set to NULL** to store `NULL`.
 4. Changed cells turn green. Nothing is written yet.
 5. Press **Apply N changes…** and confirm in the dialog. Press **Discard** (or Esc) to drop the pending changes.
+
+**Adding rows** (MySQL, MariaDB, PostgreSQL, SQL Server, Oracle): the last row of the table is empty. Double-click a cell in it, or press **Add row**, and type the values. **Tab** goes to the next cell. Another empty row appears when you start typing. A cell that shows *default* is left out, so the database uses its default or the next number. New rows are saved together with your other changes when you press **Apply**. Binary columns cannot be filled in here. For Redis and MongoDB, use the add button in their own pages.
 
 **Requirements and limits:**
 
@@ -63,6 +123,15 @@ Changing the **Server Type** tab in the connect form switches the default port a
 - **Another session holds a lock:** the save stops waiting after a short time (about 10 seconds on MySQL/MariaDB and SQL Server, 5 seconds on Oracle). The message says another session may hold the lock, for example an unfinished transaction in another window. Close or finish that transaction and save again.
 - **Connection lost or timed out during COMMIT:** the result is **unknown**. The message says so and asks you to check the data before you try again. The rows may already have been saved, so do not assume they were not.
 - **Save succeeded, table did not reload (SQL Server):** the message says the save was done and the view could not be refreshed. Refresh the table to see the data.
+
+### Right-click menu
+
+Right-click a cell to view or edit a long value, set it to NULL, undo the change, load or save it as a file, copy or paste a value or a whole row (quoted, plain, with names or tab separated), and change upper and lower case. Click a row number to select rows (**Shift** selects a range).
+
+On MySQL, MariaDB and PostgreSQL the menu can also:
+
+- **Set to function or expression**, for example `NOW()` or `price * 2`. It is saved with your other changes.
+- **Delete row**. You confirm a list of the statements first. All selected rows are deleted, or none.
 
 ## Running scripts and transactions (PostgreSQL)
 
