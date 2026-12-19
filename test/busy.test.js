@@ -101,10 +101,12 @@ for (const type of ['mysql', 'mariadb', 'postgres', 'sqlserver']) {
       await a.query('START TRANSACTION', db);
       await a.query('SELECT * FROM child', db);
       const alter = other.query('ALTER TABLE child ADD COLUMN z INT', db);
-      const p = await until(async () => (await list()).find((x) => /ALTER/.test(x.sql)), 'ALTER');
-      if (type === 'mysql') assert.equal(p.waitsFor.length, 1);
-      else assert.match(p.state, /metadata lock/i);
-      await a.close();
+      try {
+        // it is in the list a moment before it waits
+        await until(async () => (await list()).find((x) => /ALTER/.test(x.sql) && (type === 'mysql' ? x.waitsFor.length === 1 : /metadata lock/i.test(x.state))), 'ALTER that waits');
+      } finally {
+        await a.close(); // or the ALTER waits for a day
+      }
       await within(8000, alter, 'ALTER');
     });
     await (await pool.get(cfg)).query(s.drop); // the first connection was ended above: it is replaced
