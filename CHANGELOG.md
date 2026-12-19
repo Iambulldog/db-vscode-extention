@@ -2,7 +2,7 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.6.0] - Unreleased
+## [0.6.0] - 2026-12-19
 
 ### Added
 - **Folders** for connections in the sidebar: make, rename and delete them, and drag connections into them.
@@ -23,6 +23,11 @@ All notable changes to DB Connect are listed here. Versions follow [Semantic Ver
 - **PostgreSQL showed an empty database** when the user had no permission on its tables. They are now listed and marked "no permission". Materialized views are listed too.
 - Double-clicking a value with line breaks no longer removes them. It opens a larger editor.
 - Empty lists in the sidebar now say that there is nothing, instead of showing a blank row.
+
+### Not yet checked
+- Export and import on real SQL Server, Oracle and MariaDB servers. Try them on a test database first.
+- Import and export on the server with a Linux host, with Docker, and with MySQL or MariaDB. They were tested over SSH with PostgreSQL on macOS.
+- Windows.
 
 ## [0.5.1] - 2026-12-19
 
