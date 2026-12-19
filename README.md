@@ -32,6 +32,7 @@ Changing the **Server Type** tab in the connect form switches the default port a
 - **Work while a query runs:** the sidebar, tables and inspectors use an extra connection while a long query runs, so you need not wait for it. Up to three extra connections are opened, and closed again when they are not used. They do not see changes your query has not committed. Another query editor on the same connection still waits, because the editors share one session.
 - **Follow a foreign key** (MySQL, MariaDB, PostgreSQL, SQL Server): click **↗** in a cell, or right-click it and choose **Open row in …**. The **←** button takes you back.
 - **Sessions on the server:** see [Sessions and running queries](#sessions-and-running-queries).
+- **History of changes, binary log and WAL:** see [History of changes](#history-of-changes).
 - **Status bar:** **DB Connect** at the bottom of the window opens the sidebar.
 - **Stop a query:** press the ⏹ button of the editor, **Stop** above a table, or **Cancel** in the notification that appears after a moment. With Redis the connection is closed and opened again.
 - **Query history and saved queries:** **DB Connect: Query History** lists what you ran, and **Save Query…** keeps a query under a name. A chosen query is opened, not run. Queries that look like they hold a password are never kept. Set `dbConnect.queryHistorySize` to 0 to turn the history off.
@@ -66,6 +67,34 @@ Right-click a connection and choose **Sessions and Running Queries** (MySQL, Mar
 - You confirm both first. Nothing is stopped when the query you saw has finished in the meantime. On a read-only connection the buttons are missing.
 - Without extra rights you see only your own sessions: `PROCESS` on MySQL and MariaDB, `pg_read_all_stats` on PostgreSQL, `VIEW SERVER STATE` on SQL Server.
 - MariaDB does not say which session holds up an `ALTER TABLE`; the state shows only that it waits.
+
+## History of changes
+
+Right-click a connection, a database or a table and choose **History of Changes** to see what was added, edited and deleted, with the values before and after.
+
+- Choose the **Database**, the **Table** (or all tables) and the **Time** at the top. The list changes at once.
+- To find something, type it under **Value** and press **Enter**, for example an id or a name. The whole time you chose is searched, not only what is on the screen, and what was found is marked. **Change** shows only added, edited or deleted rows, **Look in** searches one column, and **Whole value** finds `5` but not `15`. **Clear filters** shows everything again.
+
+**MySQL and MariaDB** read it from the binary log of the server. Nothing is installed.
+
+- The binary log must be on, with `binlog_format = ROW` and `binlog_row_image = FULL`. MySQL 8 does this by default; MariaDB does not.
+- Your user needs `REPLICATION SLAVE` and `REPLICATION CLIENT`. With them it can see the changes of every database on the server.
+- The log holds the number of the session, not the name of the user. `TIMESTAMP` values are shown in UTC.
+- The history goes back as far as the server keeps its files. If a table was altered later, the older changes are shown without column names instead of guessed ones.
+
+**PostgreSQL** keeps no readable log, so a trigger records the tables that you choose: choose the table and press **Turn on…**. Recorded tables are marked in the list. The full SQL is shown before it runs.
+
+- Only changes after that moment are recorded, with the database user. `TRUNCATE` is recorded without the values.
+- Everything is stored in the schema `dbconnect_history` of the same database. Your table keeps its structure. Other users cannot read the history, but whoever makes a backup of the database has it too.
+- You can leave out secret columns such as passwords. If you rename such a column later, turn the history off and on again, or its values are recorded under the new name.
+- Every changed row costs one more write. If the history cannot be written, the change itself fails too, so do not use it for tables that are written to very often.
+- **Turn off…** asks whether the history is kept. **Delete old entries…** frees space; nothing is deleted by itself.
+- It needs PostgreSQL 11 or later, the owner of the table, and the right to create a schema.
+
+**Binary Log / WAL** (right-click a connection) shows the state of the server:
+
+- **MySQL, MariaDB:** whether the log is on, its format, its files and their size, and how far back it goes. You can change the format and the number of days, and start a new file. DB Connect never deletes these files: a setting that would make the server delete some at once is refused. Later the server itself deletes files that are older than the number of days. Turning the log on needs the configuration file and a restart; the page shows the lines. MariaDB and MySQL 5.7 forget the other settings at a restart, so the page shows the lines for these too.
+- **PostgreSQL:** the WAL level, archiving and its last failure, the space used, and replication slots that hold files back. This page changes nothing.
 
 ## Export and import
 
@@ -105,6 +134,7 @@ Available for MySQL, MariaDB and PostgreSQL. The work runs on the SSH server of 
 
 - **Import on Server…** takes a file from your computer, or one that is already on the server. A file from your computer is sent first; if that breaks off, choose the same file again and it continues. Keep VS Code open until the file has arrived.
 - **Export on Server…** writes a compressed file on the server (`.sql.gz`, or the `pg_dump` custom format for PostgreSQL). You can download it or import it again from the same menu.
+- **Export with Log Position** (MySQL and MariaDB with a binary log) also writes the position in the binary log into the file and the job log. It is needed to bring a database back to a point in time after the backup. Writing to the server stops for a moment when it starts. The user needs `RELOAD` and `REPLICATION CLIENT`.
 - **Server Jobs** shows the progress and the log, and lets you stop a job, download an export or delete old files.
 
 Good to know:

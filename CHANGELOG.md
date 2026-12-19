@@ -2,6 +2,13 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - Unreleased
+
+### Added
+- **History of Changes** (right-click a connection, database or table): choose a database, table and time, and search for a value. It shows what was inserted, updated and deleted, with the values before and after. MySQL and MariaDB read it from the binary log; PostgreSQL records it with a trigger that you turn on per table.
+- **Binary Log / WAL** (right-click a connection): the state of the log. For MySQL and MariaDB its format and how long files are kept can be changed. Files are never deleted from here.
+- **Export with Log Position** in Export on Server, for MySQL and MariaDB.
+
 ## [0.8.0] - Unreleased
 
 ### Added

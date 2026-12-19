@@ -6,7 +6,7 @@ import * as vscode from 'vscode';
 import { actionLog } from './actionLog';
 import { located } from './docker';
 import { Driver } from './drivers';
-import { FileKind, IDENTITY, Job, JobInfo, PATHS, Place, appName, exportScript, importScript, kindOf, listScript, parseJobs, probeScript, shq, startScript, stopScript } from './remoteJob';
+import { FileKind, IDENTITY, Job, JobInfo, PATHS, Place, appName, canReadPosition, dumpVersionScript, exportScript, importScript, kindOf, listScript, parseJobs, probeScript, shq, startScript, stopScript } from './remoteJob';
 import { check, work } from './transferView';
 import { Shell, openShell, sh } from './tunnel';
 import { ConnectionConfig, nameOf } from './types';
@@ -32,7 +32,8 @@ async function rootOf(c: Shell) {
 }
 
 /** Find programs on the server, or in the container of the database, that reach the very database shown in the sidebar. */
-async function findPlace(c: Shell, cfg: ConnectionConfig, driver: Driver, db: string): Promise<Place> {
+async function findPlace(c: Shell, cfg: ConnectionConfig, driver: Driver, db: string, position = false): Promise<Place> {
+  const version = position ? String((await driver.query('SELECT VERSION() AS v')).rows[0].v) : '';
   const wanted = String((await driver.query(isMy(cfg) ? IDENTITY.my : IDENTITY.pg, db)).rows[0]?.i ?? '');
   const at = await located(cfg);
   const places: Place[] = [{ host: at.host, port: at.port }];
@@ -50,8 +51,11 @@ async function findPlace(c: Shell, cfg: ConnectionConfig, driver: Driver, db: st
     const label = p.container ? `container "${p.container}"` : 'the server itself';
     try {
       const got = (await sh(c, probeScript(cfg, db, p), password(cfg))).trim().split('\n').pop();
-      if (wanted && got === wanted) return p;
-      why.push(`${label}: another database server answered there`);
+      if (wanted && got === wanted) {
+        const dump = position ? (await sh(c, dumpVersionScript(cfg, p))).trim() : '';
+        if (!position || canReadPosition(version, dump)) return p;
+        why.push(`${label}: this dump program cannot read the position in the binary log of a server with version ${version} (${dump})`);
+      } else why.push(`${label}: another database server answered there`);
     } catch (e) {
       why.push(`${label}: ${(e as Error).message}`);
     }
@@ -255,7 +259,7 @@ export async function exportOnServer(cfg: ConnectionConfig, getDriver: () => Pro
     const driver = await getDriver();
     const ssh = (c = await openShell(cfg));
     const { root } = await rootOf(ssh);
-    const { place, free, used } = await reading('Checking the server', async () => ({
+    let { place, free, used } = await reading('Checking the server', async () => ({
       place: await findPlace(ssh, cfg, driver, db),
       free: await freeSpace(ssh, `${root}/exports`),
       used: Number((await driver.query(isMy(cfg) ? 'SELECT COALESCE(SUM(data_length + index_length), 0) AS n FROM information_schema.TABLES WHERE table_schema = DATABASE()' : 'SELECT pg_database_size(current_database()) AS n', db)).rows[0]?.n ?? 0),
@@ -268,9 +272,14 @@ export async function exportOnServer(cfg: ConnectionConfig, getDriver: () => Pro
       `The database has ${size(used)}; the server has ${size(free)} free. The file is compressed, so it is normally smaller than the database.`,
       free < used ? 'WARNING: the free space is less than the size of the database.' : '',
     ].filter(Boolean).join('\n\n');
-    if ((await vscode.window.showInformationMessage(`Export "${db}" (${nameOf(cfg)}) on the server?`, { modal: true, detail }, 'Export')) !== 'Export') return;
+    const recorded = isMy(cfg) && (await driver.query("SHOW GLOBAL VARIABLES LIKE 'log_bin'")).rows[0]?.Value === 'ON';
+    const WITH = 'Export with Log Position';
+    const more = recorded ? `\n\n"${WITH}" also writes down the position in the binary log, which is needed to bring the database back to a later point in time. All databases of the server cannot be written to for a moment when it starts, or longer while a long query runs. The user needs the rights RELOAD and REPLICATION CLIENT.` : '';
+    const answer = await vscode.window.showInformationMessage(`Export "${db}" (${nameOf(cfg)}) on the server?`, { modal: true, detail: detail + more }, 'Export', ...(recorded ? [WITH] : []));
+    if (answer !== 'Export' && answer !== WITH) return;
+    if (answer === WITH) place = await reading('Looking for a dump program that fits', () => findPlace(ssh, cfg, driver, db, true));
     const out = `${root}/exports/${name}`;
-    await start(ssh, cfg, root, id, exportScript(cfg, db, place, id, out), { connectionId: cfg.id, action: 'export', db, file: name, where: place.container ? `container ${place.container}` : 'server' }, out);
+    await start(ssh, cfg, root, id, exportScript(cfg, db, place, id, out, answer === WITH), { connectionId: cfg.id, action: 'export', db, file: name, where: place.container ? `container ${place.container}` : 'server' }, out);
     actionLog.log(`Export ${db} on ${ssh.place}`, 'Started on the server', 0);
     openServerJobs(cfg, getDriver);
   } catch (e) {

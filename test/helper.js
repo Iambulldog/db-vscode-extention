@@ -45,7 +45,7 @@ const vscode = {
     withProgress: (_o, f) => f({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) }),
     createOutputChannel: () => ({ appendLine() {} }),
     createWebviewPanel: () => {
-      const p = { webview: { postMessage: async (m) => { p.last = m; }, onDidReceiveMessage: (f) => { p.send = f; } }, visible: true, reveal() {}, onDidChangeViewState() {}, onDidDispose: (f) => { p.dispose = f; } };
+      const p = { webview: { postMessage: async (m) => { p.last = m; }, onDidReceiveMessage: (f) => { p.send = f; } }, visible: true, reveal() {}, onDidChangeViewState() {}, onDidDispose: (f) => { const before = p.dispose; p.dispose = () => { before?.(); f(); }; } };
       return (ui.panel = p);
     },
   },

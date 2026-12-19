@@ -7,6 +7,8 @@ import { openTunnel, Tunnel } from './tunnel';
 import { MssqlDriver, OracleDriver, RedisDriver } from './moreDrivers';
 import * as tls from 'tls';
 import * as net from 'net';
+import { withoutChecksum } from './binlogEvents';
+import { ReadLog } from './binlogRead';
 import { SqlExpr } from './cellTools';
 import { MysqlTransfer, PgTransfer, Transfer } from './transfer';
 import { BatchError, EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
@@ -76,6 +78,8 @@ export interface Driver {
   deleteRows?(database: string, table: string, keys: Record<string, unknown>[]): Promise<void>;
   /** change the structure with one statement, on its own connection (ALTER commits whatever is open on the connection it runs on) */
   runDdl?(database: string, sql: string): Promise<void>;
+  /** MySQL and MariaDB: read the binary log, on its own connection */
+  binlog?: ReadLog;
   /** Redis only: a separate connection for the key browser */
   redisSession?(database: string): Promise<RedisSession>;
   /** MongoDB only: the database itself, for the document browser */
@@ -276,6 +280,71 @@ class MysqlDriver implements Driver {
       await withDeadline(3000, w.end()).catch(() => w.destroy());
     }
   }
+  binlog: ReadLog = async (from, on, signal) => {
+    const w = await this.create();
+    const core = (w as unknown as { connection: { addCommand(c: unknown): void; write(b: Buffer): void; _resetSequenceId(): void; _bumpSequenceId(n: number): void } }).connection;
+    try {
+      // "I understand checksums": the events come as they are in the file. The two names are for old and new servers.
+      await w.query("SET @master_binlog_checksum = 'CRC32', @source_binlog_checksum = 'CRC32'");
+      const bare = withoutChecksum();
+      return await new Promise<'end' | 'stopped'>((resolve, reject) => {
+        const stop = () => reject(new Error('Stopped by you.'));
+        if (signal?.aborted) return stop();
+        signal?.addEventListener('abort', stop, { once: true });
+        w.on('error', reject);
+        w.on('end', () => reject(new Error('The connection was lost while the binary log was read.')));
+        let sent = false;
+        let done = false;
+        core.addCommand({
+          execute(packet: { isError(): boolean; asError(e: string): Error; isEOF(): boolean; buffer: Buffer; offset: number; end: number } | undefined) {
+            if (!sent) {
+              sent = true;
+              const name = Buffer.from(from.file, 'utf8');
+              const m = Buffer.alloc(15 + name.length);
+              m.writeUIntLE(11 + name.length, 0, 3); // length, then the number of the packet: 0
+              m[4] = 0x12; // COM_BINLOG_DUMP
+              m.writeUInt32LE(from.pos, 5);
+              // 1: answer "end" instead of waiting for new events, 2: MariaDB also sends the statements
+              m.writeUInt16LE(3, 9);
+              // must differ from the replicas of this server: one with the same number would be disconnected
+              m.writeUInt32LE(0x40000000 + Math.floor(Math.random() * 0x3fffffff), 11);
+              name.copy(m, 15);
+              core._resetSequenceId();
+              core._bumpSequenceId(1);
+              core.write(m);
+              return false;
+            }
+            if (done || !packet) return false;
+            try {
+              if (packet.isError()) {
+                done = true;
+                reject(packet.asError('utf8'));
+              } else if (packet.isEOF()) {
+                done = true;
+                resolve('end');
+                // the first byte says that it is an event
+              } else if (!on(bare(packet.buffer.subarray(packet.offset + 1, packet.end)))) {
+                done = true;
+                resolve('stopped');
+              }
+            } catch (e) {
+              done = true;
+              reject(e);
+            }
+            return false;
+          },
+        });
+      });
+    } finally {
+      const id = (w as unknown as { threadId?: number }).threadId;
+      w.destroy(); // a log that is being sent cannot be stopped in another way
+      // the server notices that late, and until then it counts as a replica and keeps the files from being deleted
+      if (id) {
+        await this.query(`KILL ${id}`).catch(() => undefined);
+        for (let i = 0; i < 40 && (await this.query(`SELECT ID FROM information_schema.PROCESSLIST WHERE ID = ${id}`).catch(() => undefined))?.rows.length; i++) await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+  };
   async updateRow(db: string, t: string, key: Record<string, unknown>, changes: Record<string, unknown>, conn?: mysql.Connection) {
     const ks = Object.keys(key);
     const cs = Object.keys(changes);
@@ -477,6 +546,19 @@ class PostgresDriver implements Driver {
       const r = await w.query(`DELETE FROM ${this.quoteTable(t)} WHERE ${ks.map((k, i) => `${this.quoteIdent(k)} = $${i + 1}`).join(' AND ')}`, ks.map((k) => key[k]));
       return r.rowCount ?? 0;
     });
+  }
+  async runDdl(db: string, sql: string) {
+    const w = await this.make(db);
+    try {
+      await w.query('BEGIN');
+      // a table that waits for this lock blocks everyone behind it, so do not wait long
+      await w.query("SET LOCAL lock_timeout = '10s'");
+      await w.query(sql);
+      await w.query('COMMIT');
+    } finally {
+      // an open transaction ends with the connection
+      await w.end().catch(() => undefined);
+    }
   }
   async transfer(db: string): Promise<Transfer> {
     return new PgTransfer(await this.make(db), () => this.make(db));
@@ -783,6 +865,10 @@ class TunneledDriver implements Driver {
     if (!this.d.runDdl) throw new Error('This database cannot be changed here.');
     await this.d.runDdl(db, sql);
   }
+  binlog: ReadLog = async (...a) => {
+    if (!this.d.binlog) throw new Error('This database has no binary log.');
+    return this.d.binlog(...a);
+  };
   async redisSession(db: string) {
     if (!this.d.redisSession) throw new Error('This is not a Redis connection.');
     return this.d.redisSession(db);
@@ -830,7 +916,7 @@ function serialize(d: Driver): Driver {
         };
       }
       // its own connection, so nothing waits for it; but the driver must not be closed meanwhile
-      if (prop === 'runDdl') {
+      if (prop === 'runDdl' || prop === 'binlog') {
         return async (...args: unknown[]) => {
           reads++;
           try {

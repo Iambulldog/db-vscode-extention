@@ -20,6 +20,9 @@ import { dropRedisSessions, openRedisBrowser } from './redisView';
 import { Host, openInspector, openSchemaEditor, openTableEditor } from './structureView';
 import { ForeignKey, foreignKeys, followSql } from './foreignKeys';
 import { hasProcesses } from './processes';
+import { openHistory } from './historyView';
+import { hasLog } from './logStatus';
+import { openLogStatus } from './logView';
 import { openProcesses } from './processView';
 import { NameCache, completionProvider } from './completeProvider';
 import { Assist } from './suggest';
@@ -949,6 +952,18 @@ export function activate(ctx: vscode.ExtensionContext) {
         if (!now) throw new Error('This connection was deleted.');
         return { cfg: now, driver: await getDriver(now, 'apart') };
       });
+    }),
+    vscode.commands.registerCommand('dbConnect.logStatus', (n?: DbNode) => {
+      const cfg = n?.connectionId ? store.get(n.connectionId) : undefined;
+      if (!cfg) return;
+      if (!hasLog(cfg.type)) return void vscode.window.showInformationMessage('This page is available for MySQL, MariaDB and PostgreSQL.');
+      openLogStatus(host, cfg);
+    }),
+    vscode.commands.registerCommand('dbConnect.history', (n?: DbNode) => {
+      const cfg = n?.connectionId ? store.get(n.connectionId) : undefined;
+      if (!cfg || !n) return;
+      if (!hasLog(cfg.type)) return void vscode.window.showInformationMessage('The history of changes is available for MySQL, MariaDB and PostgreSQL.');
+      openHistory(host, cfg, n.database, n.table);
     }),
     vscode.commands.registerCommand('dbConnect.schemaInfo', (n?: DbNode) => {
       const cfg = n?.connectionId ? store.get(n.connectionId) : undefined;

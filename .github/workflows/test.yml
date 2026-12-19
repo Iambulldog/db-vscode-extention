@@ -22,11 +22,6 @@ jobs:
         env: { MYSQL_ROOT_PASSWORD: Only-For-Tests-1 }
         ports: ['3306:3306']
         options: --health-cmd "mysqladmin ping -h 127.0.0.1 -pOnly-For-Tests-1" --health-interval 5s --health-timeout 5s --health-retries 30
-      mariadb:
-        image: mariadb:11
-        env: { MARIADB_ROOT_PASSWORD: Only-For-Tests-1 }
-        ports: ['3307:3306']
-        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 30
       postgres:
         image: postgres:17
         env: { POSTGRES_PASSWORD: Only-For-Tests-1 }
@@ -46,6 +41,11 @@ jobs:
         with:
           node-version: 22
       - run: npm ci --ignore-scripts
+      - name: Start MariaDB with its binary log on
+        run: |
+          docker run -d --name mariadb -p 3307:3306 -e MARIADB_ROOT_PASSWORD="$DB_TEST_PASSWORD" mariadb:11 --log-bin=binlog --server-id=1
+          for i in $(seq 60); do docker exec mariadb healthcheck.sh --connect --innodb_initialized && exit 0; sleep 2; done
+          docker logs mariadb; exit 1
       - name: Start Redis
         run: docker run -d -p 127.0.0.1:6379:6379 redis:7 redis-server --requirepass "$DB_TEST_PASSWORD"
       - name: Test

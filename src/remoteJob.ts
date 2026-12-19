@@ -73,6 +73,16 @@ export function probeScript(cfg: ConnectionConfig, db: string, at: Place) {
     : `${tool(cfg, at, '$CLI', `-N -B --database=${shq(db)} -e ${shq(IDENTITY.my)}`)} </dev/null`}\n`;
 }
 
+export const dumpVersionScript = (cfg: ConnectionConfig, at: Place) => `${PATHS}${setup(cfg, at)}${at.container ? `docker exec ${shq(at.container)} ` : ''}$DUMP --version\n`;
+
+/** MySQL 8.2 renamed the statement that tells the position in the binary log, and 8.4 removed the old name. A dump program knows only one of them. */
+export function canReadPosition(server: string, dump: string): boolean {
+  const num = (s?: string) => { const [a, b] = (s ?? '0.0').split('.').map(Number); return a * 100 + b; };
+  const v = /mariadb/i.test(server) ? 0 : num(/^\d+\.\d+/.exec(server)?.[0]);
+  const newer = !/mariadb/i.test(dump) && !/Distrib/.test(dump) && num(/Ver (\d+\.\d+)/.exec(dump)?.[1]) >= 802;
+  return newer ? v >= 802 : v < 804;
+}
+
 export const readPassword = (cfg: ConnectionConfig) => {
   const v = isPg(cfg) ? 'PGPASSWORD' : 'MYSQL_PWD';
   return `IFS= read -r P\n[ -z "$P" ] || { ${v}=$P; export ${v}; }\nP=\n`;
@@ -134,7 +144,7 @@ finish $c
 }
 
 /** writes `out`, which only gets its real name when it is complete */
-export function exportScript(cfg: ConnectionConfig, db: string, at: Place, id: string, out: string) {
+export function exportScript(cfg: ConnectionConfig, db: string, at: Place, id: string, out: string, position = false) {
   const part = shq(out + '.part');
   const pre = setup(cfg, at);
   if (isPg(cfg)) {
@@ -147,10 +157,14 @@ mv ${part} ${shq(out)} || finish 1
 case "$H" in *column-statistics*) O="$O --column-statistics=0";; esac
 case "$H" in *set-gtid-purged*) O="$O --set-gtid-purged=OFF";; esac
 case "$H" in *no-tablespaces*) O="$O --no-tablespaces";; esac
-step "Exporting"
+${position ? `case "$H" in *--source-data*) O="$O --source-data=2";; *--master-data*) O="$O --master-data=2";; *) echo "This mysqldump cannot write down the position in the binary log."; finish 1;; esac
+` : ''}step "Exporting"
 { ${tool(cfg, at, '$DUMP', `$O --single-transaction --quick --routines --triggers --events --hex-blob --default-character-set=utf8mb4 -- ${shq(db)}`)}; echo $? >feedcode; } | gzip -c >${part} || finish 1
 [ "$(cat feedcode)" = 0 ] || finish 1
-mv ${part} ${shq(out)} || finish 1
+${position ? `P=$(gzip -dc <${part} 2>/dev/null | head -n 100 | sed -n 's/^-- CHANGE [A-Z ]* TO //p' | head -n 1)
+[ -n "$P" ] || { echo "The position in the binary log is missing in the file."; finish 1; }
+echo "Position in the binary log: $P"
+` : ''}mv ${part} ${shq(out)} || finish 1
 `);
 }
 

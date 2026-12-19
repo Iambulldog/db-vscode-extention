@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: browse, query and edit MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with SSH tunnel and an Action Output log",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "publisher": "iambulldog",
   "license": "MIT",
   "engines": {
@@ -198,6 +198,16 @@
         "command": "dbConnect.processes",
         "title": "Sessions and Running Queries",
         "icon": "$(pulse)"
+      },
+      {
+        "command": "dbConnect.logStatus",
+        "title": "Binary Log / WAL",
+        "icon": "$(history)"
+      },
+      {
+        "command": "dbConnect.history",
+        "title": "History of Changes",
+        "icon": "$(history)"
       }
     ],
     "languages": [
@@ -386,6 +396,16 @@
           "command": "dbConnect.processes",
           "when": "viewItem == connection",
           "group": "1_edit@0"
+        },
+        {
+          "command": "dbConnect.logStatus",
+          "when": "viewItem == connection",
+          "group": "1_edit@0"
+        },
+        {
+          "command": "dbConnect.history",
+          "when": "viewItem == table || viewItem == database || viewItem == connection",
+          "group": "5_history"
         }
       ],
       "editor/title": [
@@ -503,6 +523,14 @@
         {
           "command": "dbConnect.processes",
           "when": "false"
+        },
+        {
+          "command": "dbConnect.logStatus",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.history",
+          "when": "false"
         }
       ]
     },
@@ -537,7 +565,7 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "bundle": "tsc -p ./ && node esbuild.js",
-    "test": "npm run bundle && node --test --test-force-exit test/*.test.js",
+    "test": "npm run bundle && node --test --test-force-exit --test-timeout=240000 test/*.test.js",
     "package": "vsce package",
     "vscode:prepublish": "npm run bundle"
   },

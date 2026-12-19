@@ -151,10 +151,14 @@ for (const type of ['mysql', 'mariadb', 'postgres']) {
         return j;
       };
       ui.panel = undefined;
+      const logged = type !== 'postgres' && (await d.query("SHOW GLOBAL VARIABLES LIKE 'log_bin'")).rows[0].Value === 'ON';
+      if (logged) ui.answer = 1; // Export with Log Position
       await J.exportOnServer(cfg, async () => d, 'dbc_job');
+      ui.answer = 0;
       assert(ui.panel, ui.last);
       assert(ui.panel.webview.html.includes(way === 'over SSH' ? 'Work on bykey' : 'Work on this machine'));
       const made = await finish('done');
+      if (logged) assert.match(made.log, /Position in the binary log: \w+_LOG_FILE='[^']+', \w+_LOG_POS=\d+/);
       const jobs = path.join(home, '.dbconnect');
       ui.save = path.join(tmp, `${type}-down`);
       await ui.panel.send({ type: 'download', id: made.id });

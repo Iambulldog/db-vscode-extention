@@ -197,3 +197,11 @@ test('the value of a foreign key is written exactly', () => {
   assert.equal(sql('mysql', { a: new Date(), b: 1 }), undefined);
   assert(!follows(k, { a: 1, b: null }));
 });
+
+test('a dump program that knows how to ask for the position', () => {
+  const { canReadPosition: can } = require(R + 'remoteJob.js');
+  const d = { old: 'mysqldump  Ver 8.0.46 for Linux on x86_64 (MySQL Community Server - GPL)', new: 'mysqldump  Ver 9.5.0 for macos (Homebrew)', m57: 'mysqldump  Ver 10.13 Distrib 5.7.44, for Linux (x86_64)', maria: 'mariadb-dump from 11.4.2-MariaDB, client 10.19 for debian-linux-gnu (x86_64)' };
+  for (const [server, fits] of [['8.0.46', 'old m57 maria'], ['5.7.44-log', 'old m57 maria'], ['11.4.2-MariaDB', 'old m57 maria'], ['8.4.6', 'new'], ['9.5.0', 'new'], ['8.3.0', 'old m57 maria new']]) {
+    assert.deepEqual(Object.keys(d).filter((k) => can(server, d[k])).sort(), fits.split(' ').sort(), server);
+  }
+});
