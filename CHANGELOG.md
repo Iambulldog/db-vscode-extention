@@ -2,7 +2,7 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.7.0] - Unreleased
+## [0.7.0] - 2026-12-19
 
 ### Added
 - **Production** connections are marked in red, and changes are confirmed before they run, with a warning for `DELETE` or `UPDATE` without `WHERE`, `DROP` and `TRUNCATE`.
