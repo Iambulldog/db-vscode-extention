@@ -2,7 +2,7 @@
 
 VS Code extension: a database client for MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with an optional SSH tunnel.
 
-> **Version 0.5.1.** If you use 0.5.0, read the [CHANGELOG](CHANGELOG.md) first: 0.5.0 may have changed the wrong row or the wrong database. The CHANGELOG also lists the features that are not yet tested.
+> If you still use 0.5.0, update it: it may have changed the wrong row or the wrong database. See the [CHANGELOG](CHANGELOG.md), which also lists what is not yet tested.
 
 ## Supported databases
 
@@ -21,12 +21,15 @@ Changing the **Server Type** tab in the connect form switches the default port a
 ## Features
 
 - **Sidebar tree:** Connection → Database → Table/Collection → Column. Primary-key columns show a key icon. PostgreSQL shows Databases → Schemas → Tables, Views, Functions and more; Redis keys are grouped by `:`.
-- **Docker:** **Find in Docker…** in the connect form lists the database containers on your SSH server, or on the machine of the VS Code window (the remote one in a Remote-SSH window). Choose one; its address is looked up each time you connect, so it still works after the container got a new IP. A published port is not needed on Linux. Your user must be allowed to use `docker`.
+- **Find databases…** in the connect form lists the databases that run on your SSH server, or on the machine of the VS Code window (the remote one in a Remote-SSH window): Docker containers, and programs with an open port. Without administrator rights the type can be a guess from the port number. For a container, the address is looked up each time you connect, so it still works after the container got a new IP. A published port is not needed on Linux. Your user must be allowed to use `docker`.
 - **Folders:** **New Folder** above the sidebar makes a folder for connections. Drag a connection into it, or right-click and choose **Move to Folder…**. Drop it on the empty part of the sidebar to take it out. Deleting a folder keeps its connections.
 - **Connect form:** Name, Folder, Server Type, Host, Port, Username, Password, Database, Socket Path, Timeout, SSL, and an optional SSH tunnel. **Test Connection** checks the settings before you save.
+- **Production and read-only:** mark a connection as production, or refuse every change. See [Protecting real data](#protecting-real-data).
 - **Secure passwords:** database and SSH passwords are stored in VS Code SecretStorage, never in settings. When editing, leave the password field empty to keep the saved one.
 - **Table preview:** click a table to see its first rows (default 100, change with `dbConnect.pageSize`). Change the statement above the rows and press **Cmd/Ctrl+Enter** to filter or sort. Column names, tables and keywords are suggested while you type (**Tab** accepts, **Ctrl+Space** or **Alt+Space** asks). Rows stay editable on MySQL, MariaDB and PostgreSQL while the statement reads `SELECT *` from that table with only `WHERE`, `ORDER BY` or `LIMIT`.
 - **New Query:** open an SQL editor and press **Cmd+Enter** (Mac) or **Ctrl+Enter** (Windows/Linux). It runs the selected text, or the whole file if nothing is selected. Statements are split on `;`, skipping semicolons inside strings and comments. The splitter follows each database's rules, for example `GO` batches in SQL Server, `/` ends a PL/SQL block in Oracle, and `$$` bodies in PostgreSQL.
+- **Stop a query:** press the ⏹ button of the editor, **Stop** above a table, or **Cancel** in the notification that appears after a moment. With Redis the connection is closed and opened again.
+- **Query history and saved queries:** **DB Connect: Query History** lists what you ran, and **Save Query…** keeps a query under a name. A chosen query is opened, not run. Queries that look like they hold a password are never kept. Set `dbConnect.queryHistorySize` to 0 to turn the history off.
 - **Database choice before running:** if a query file has no database selected, the extension asks you to pick one first.
 - **Database changes inside a script:** a `USE other_db` (MySQL/MariaDB, SQL Server) or `SELECT n` (Redis) line changes the database for the rest of that run only. The next run starts from the database the window was opened with.
 - **Inspector** (ℹ icon on a database or table): tabs with details, columns, indexes, triggers, views, routines, grants, foreign keys, partitions and DDL. All tabs on MySQL/MariaDB; no Events or DDL on PostgreSQL; a short version on SQL Server and Oracle. Row counts are estimates on MySQL and PostgreSQL, so large tables open quickly.
@@ -38,6 +41,15 @@ Changing the **Server Type** tab in the connect form switches the default port a
 - **Edit table data:** see [Editing rows](#editing-rows).
 - **Action Output** panel: see [Action Output](#action-output).
 - **Update check:** on startup the extension checks GitHub Releases for a newer version (see [Updates](#updates)).
+
+## Protecting real data
+
+Two choices in the connect form, under **Safety**:
+
+- **Production** marks the connection in red in the sidebar, the status bar and on its pages. Before a statement that changes data or structure runs, you see it once more and confirm it. A `DELETE` or `UPDATE` without `WHERE`, a `DROP` and a `TRUNCATE` get an extra warning.
+- **Read-only** refuses every change: in queries, tables, imports, the Redis and MongoDB browsers, and Server Jobs imports. On MySQL, MariaDB, PostgreSQL and Oracle the server is also asked for a read-only transaction, so a function that writes is refused too. On SQL Server, MongoDB and Redis only DB Connect checks the statement.
+
+Both are a safety net against mistakes. For real protection, use a database user that may only read.
 
 ## Export and import
 
@@ -73,7 +85,7 @@ Changing the **Server Type** tab in the connect form switches the default port a
 
 For a database of many gigabytes, let the server do the work. No commands to type and no `tmux` needed: the work goes on when you close VS Code or lose the connection.
 
-Available for MySQL, MariaDB and PostgreSQL connections with **Use SSH tunnel** turned on. Right-click a database:
+Available for MySQL, MariaDB and PostgreSQL. The work runs on the SSH server of the connection. Without an SSH tunnel it runs on the machine of the VS Code window, which is the remote one in a Remote-SSH window (not on Windows). Right-click a database:
 
 - **Import on Server…** takes a file from your computer, or one that is already on the server. A file from your computer is sent first; if that breaks off, choose the same file again and it continues. Keep VS Code open until the file has arrived.
 - **Export on Server…** writes a compressed file on the server (`.sql.gz`, or the `pg_dump` custom format for PostgreSQL). You can download it or import it again from the same menu.
@@ -192,6 +204,7 @@ Use an SSH tunnel when the database is only reachable from a server.
 1. In the connect form, tick **Use SSH tunnel**.
 2. Fill in the SSH host, port (default 22), and user.
 3. Choose one login method:
+   - **SSH config, agent or usual keys:** works like `ssh name` in a terminal. Type a name from `~/.ssh/config` as the SSH Host and leave the rest empty. `HostName`, `User`, `Port`, `IdentityFile`, `IdentityAgent`, `ProxyJump` and `Include` are used. `ProxyCommand` and conditions of `Match` are not supported. In a Remote-SSH window, the file on the remote machine is read.
    - **Password:** enter the SSH password.
    - **Key file:** enter the path to the private key (for example `~/.ssh/id_ed25519`), and the passphrase in the password field if the key has one.
 4. Set **Host** and **Port** to the database as seen **from the SSH server**.

@@ -1,6 +1,7 @@
 import { execFile } from 'child_process';
+import { Listener, PORTS_SCRIPT, parseListeners } from './listening';
 import { PATHS, shq } from './remoteJob';
-import { connectSsh, sh } from './tunnel';
+import { connectSsh, sh, sshShell } from './tunnel';
 import { ConnectionConfig, DEFAULT_PORTS, DbType } from './types';
 
 export interface Container {
@@ -66,10 +67,14 @@ export function addressOf(c: Container, port: number, direct: boolean): { host: 
   return { host: c.ips[0], port };
 }
 
-type Docker = (args: string[]) => Promise<string>;
+interface Machine {
+  docker(args: string[]): Promise<string>;
+  /** its open TCP ports, as text */
+  ports(): Promise<string>;
+}
 
-/** Use Docker where the connection starts: on its SSH server, or on the machine where this extension runs. */
-async function withDocker<T>(cfg: Pick<ConnectionConfig, 'ssh' | 'connectTimeout'>, use: (docker: Docker) => Promise<T>): Promise<T> {
+/** Work where the connection starts: on its SSH server, or on the machine where this extension runs. */
+async function onMachine<T>(cfg: Pick<ConnectionConfig, 'ssh' | 'connectTimeout'>, use: (machine: Machine) => Promise<T>): Promise<T> {
   const explain = (e: unknown) => {
     const text = (e as Error).message;
     const place = cfg.ssh?.enabled ? `the SSH server ${cfg.ssh.host}` : 'the machine where DB Connect runs';
@@ -78,32 +83,58 @@ async function withDocker<T>(cfg: Pick<ConnectionConfig, 'ssh' | 'connectTimeout
     return e;
   };
   if (cfg.ssh?.enabled) {
-    const c = await connectSsh(cfg as ConnectionConfig);
+    const c = sshShell(await connectSsh(cfg));
     try {
-      return await use((args) => sh(c, `${PATHS}docker ${args.map(shq).join(' ')}`).catch((e) => { throw explain(e); }));
+      return await use({
+        docker: (args) => sh(c, `${PATHS}docker ${args.map(shq).join(' ')}`).catch((e) => { throw explain(e); }),
+        ports: () => sh(c, PORTS_SCRIPT),
+      });
     } finally {
       c.end();
     }
   }
   // a window that was not started from a terminal has a short PATH
   const env = process.platform === 'win32' ? process.env : { ...process.env, PATH: `${process.env.PATH ?? ''}:/usr/local/bin:/opt/homebrew/bin:/snap/bin` };
-  return use((args) => new Promise<string>((resolve, reject) => {
-    execFile('docker', args, { env, timeout: 15_000, maxBuffer: 16 * 1024 * 1024 }, (e, out, err) => {
+  const run = (program: string, args: string[]) => new Promise<string>((resolve, reject) => {
+    execFile(program, args, { env, timeout: 15_000, maxBuffer: 16 * 1024 * 1024 }, (e, out, err) => {
       if (!e) return resolve(out);
-      const text = e.killed ? 'Docker did not answer within 15 seconds.' : err.trim().slice(0, 500) || e.message;
-      reject(explain(Object.assign(new Error(text), { code: e.code })));
+      const text = e.killed ? `${program} did not answer within 15 seconds.` : err.trim().slice(0, 500) || e.message;
+      reject(Object.assign(new Error(text), { code: e.code }));
     });
-  }));
+  });
+  return use({
+    docker: (args) => run('docker', args).catch((e) => { throw explain(e); }),
+    ports: () => (process.platform === 'win32' ? run('netstat', ['-ano', '-p', 'TCP']) : run('/bin/sh', ['-c', PORTS_SCRIPT])),
+  });
 }
 
-/** The running containers that look like a database, real servers first. */
-export async function findContainers(cfg: Pick<ConnectionConfig, 'ssh' | 'connectTimeout'>): Promise<Container[]> {
-  return withDocker(cfg, async (docker) => {
-    const ids = (await docker(['ps', '-q'])).split('\n').map((s) => s.trim()).filter(Boolean);
-    if (!ids.length) return [];
-    return parseContainers(await docker(['inspect', '-f', FORMAT, ...ids]))
-      .filter((c) => c.type)
-      .sort((a, b) => Number(b.server) - Number(a.server) || a.name.localeCompare(b.name));
+export interface Found {
+  containers: Container[];
+  listeners: Listener[];
+  /** why Docker could not be read */
+  noDocker?: string;
+}
+
+/** The databases on the machine where the connection starts: in running containers, and programs with an open port. */
+export async function findDatabases(cfg: Pick<ConnectionConfig, 'ssh' | 'connectTimeout'>): Promise<Found> {
+  return onMachine(cfg, async (m) => {
+    const docker = async () => {
+      const ids = (await m.docker(['ps', '-q'])).split('\n').map((s) => s.trim()).filter(Boolean);
+      return ids.length ? parseContainers(await m.docker(['inspect', '-f', FORMAT, ...ids])) : [];
+    };
+    let noDocker: string | undefined;
+    const [all, ports] = await Promise.all([
+      docker().catch((e): Container[] => { noDocker = (e as Error).message; return []; }),
+      m.ports().catch(() => ''),
+    ]);
+    // a published port is the container again, also when the program behind it cannot be seen
+    const published = new Set(all.flatMap((c) => Object.values(c.ports).flatMap((b) => (b ?? []).map((x) => Number(x.HostPort)))));
+    for (const c of all) if (c.hostNetwork && c.type) published.add(innerPort(c));
+    return {
+      containers: all.filter((c) => c.type).sort((a, b) => Number(b.server) - Number(a.server) || a.name.localeCompare(b.name)),
+      listeners: parseListeners(ports).filter((l) => !published.has(l.port)),
+      noDocker,
+    };
   });
 }
 
@@ -112,7 +143,7 @@ export async function located(cfg: ConnectionConfig): Promise<ConnectionConfig> 
   if (!cfg.container) return cfg;
   const name = cfg.container;
   if (!/^\w[\w.-]*$/.test(name)) throw new Error('The name of the Docker container is not valid.');
-  const text = await withDocker(cfg, (docker) => docker(['inspect', '--type', 'container', '-f', `{{.State.Running}}\t${FORMAT}`, name])).catch((e) => {
+  const text = await onMachine(cfg, (m) => m.docker(['inspect', '--type', 'container', '-f', `{{.State.Running}}\t${FORMAT}`, name])).catch((e) => {
     throw /no such/i.test((e as Error).message) ? new Error(`There is no Docker container named "${name}". Edit the connection and choose it again.`) : e;
   });
   if (!text.startsWith('true')) throw new Error(`The Docker container "${name}" is not running.`);

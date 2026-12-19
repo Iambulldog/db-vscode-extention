@@ -5,7 +5,8 @@ export interface SshConfig {
   host: string;
   port: number;
   username: string;
-  authMethod: 'password' | 'key';
+  /** config: as `ssh` would do it, with ~/.ssh/config, the SSH agent and the usual key files */
+  authMethod: 'password' | 'key' | 'config';
   privateKeyPath: string;
   /** never persisted in globalState; lives in SecretStorage */
   password?: string;
@@ -36,9 +37,16 @@ export interface ConnectionConfig {
   /** set only while tunnelling: the real server name that the certificate must match */
   tlsServerName?: string;
   ssh?: SshConfig;
+  /** real data: marked in red, and statements that write are confirmed first */
+  production?: boolean;
+  /** nothing can be changed through this connection */
+  readOnly?: boolean;
   /** never persisted in globalState; lives in SecretStorage */
   password?: string;
 }
+
+/** Name of a connection for questions and titles, so that production is never overlooked. */
+export const nameOf = (c: Pick<ConnectionConfig, 'name' | 'production'>) => (c.production ? `⚠ PRODUCTION ${c.name}` : c.name);
 
 export interface QueryResult {
   columns: string[];

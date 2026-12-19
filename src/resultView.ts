@@ -6,7 +6,8 @@ import { CELL_MENU_CSS, CELL_MENU_HTML, cellMenuScript } from './cellMenu';
 import { COPY_STYLES, formatRows, parseRow, quote, textOf } from './cellTools';
 import { Assist, suggest } from './suggest';
 import type { Sort } from './tableQuery';
-import { QueryResult } from './types';
+import { PRODUCTION_CSS } from './structureView';
+import { ConnectionConfig, QueryResult, nameOf } from './types';
 
 let panel: vscode.WebviewPanel | undefined;
 let listener: vscode.Disposable | undefined;
@@ -72,6 +73,9 @@ export interface RunRequest {
 export interface GridExtras {
   /** MySQL: a backslash inside quotes is an escape */
   backslash?: boolean;
+  /** shown above the result when it is production or read-only */
+  connection?: ConnectionConfig;
+  stop?(): Promise<void>;
   remove?(block: number, rows: number[]): Promise<void>;
   export?(block: number): Promise<void>;
 }
@@ -170,6 +174,7 @@ export function showResults(title: string, blocks: ResultBlock[], onApply?: Appl
   listener?.dispose();
   const view = panel.webview;
   listener = view.onDidReceiveMessage(async (m: { type: string; block: number; edits: CellEdit[]; sql?: unknown; term?: unknown; column?: unknown; sort?: unknown }) => {
+    if (m?.type === 'stop') return void more.stop?.();
     if (m?.type === 'run' && box) {
       try {
         const text = (v: unknown, max: number) => (typeof v === 'string' && v.length <= max ? v : '');
@@ -205,7 +210,7 @@ export function showResults(title: string, blocks: ResultBlock[], onApply?: Appl
     }
   });
   const nonce = crypto.randomBytes(16).toString('hex');
-  view.html = render(blocks, view.cspSource, nonce, box);
+  view.html = render(blocks, view.cspSource, nonce, box, more.connection);
 }
 
 /** Cells holding plain text / numbers / booleans can be edited; dates, binary and nested values cannot. */
@@ -232,7 +237,7 @@ const UNSET_HTML = '<span class="null">default</span>';
 /** Safe inside a script element: "<" could otherwise close it. */
 const json = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
-function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox) {
+function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox, conn?: ConnectionConfig) {
   const body = blocks
     .map((b, bi) => {
       const shown = actionLog.mask(b.sql);
@@ -316,9 +321,10 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox)
   #sql:focus { outline: 1px solid var(--vscode-focusBorder); }
   #tools { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
 ${SUGGEST_CSS}
-${CELL_MENU_CSS}
-</style></head><body>${box ? `<div id="box"><textarea id="sql" spellcheck="false" autocomplete="off" aria-label="Statement">${'\n'}${esc(box.sql)}</textarea>
-<div id="tools"><button id="run" class="primary">Run</button><span class="hint" id="boxhint">${BOX_HINT}</span></div>${box.find ? findBar(box.find) : ''}</div>` : ''}${body || '<p>No statements.</p>'}${CELL_MENU_HTML}
+${CELL_MENU_CSS}${conn?.production ? PRODUCTION_CSS : ''}
+  .conn { font-size: 12px; margin: 4px 0 8px; } .conn.prod { color: var(--vscode-errorForeground); font-weight: 600; }
+</style></head><body>${conn && (conn.production || conn.readOnly) ? `<div class="conn${conn.production ? ' prod' : ''}">${esc(nameOf(conn))}${conn.readOnly ? ' · read-only' : ''}</div>` : ''}${box ? `<div id="box"><textarea id="sql" spellcheck="false" autocomplete="off" aria-label="Statement">${'\n'}${esc(box.sql)}</textarea>
+<div id="tools"><button id="run" class="primary">Run</button><button id="stop" hidden>Stop</button><span class="hint" id="boxhint">${BOX_HINT}</span></div>${box.find ? findBar(box.find) : ''}</div>` : ''}${body || '<p>No statements.</p>'}${CELL_MENU_HTML}
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const UNSET_HTML = ${json(UNSET_HTML)};
@@ -512,8 +518,11 @@ function boxScript(box: SqlBox) {
     if (!ta.value.trim()) return;
     hint.textContent = 'Running…';
     document.querySelectorAll('button').forEach((b) => b.disabled = true);
+    stop.hidden = false; stop.disabled = false;
     vscode.postMessage({ type: 'run', sql: ta.value, term: term ? term.value : '', column: incol ? incol.value : '', sort });
   };
+  const stop = document.getElementById('stop');
+  stop.onclick = () => { stop.disabled = true; vscode.postMessage({ type: 'stop' }); };
   document.getElementById('run').onclick = () => run();
   attachSuggest(ta, ${json(box.assist)}, () => run());
   if (term) {
@@ -526,7 +535,7 @@ function boxScript(box: SqlBox) {
       th.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); run(th.textContent); } };
     }
   }
-  window.addEventListener('message', (e) => { if (e.data.type === 'idle') hint.textContent = ${json(BOX_HINT)}; });
+  window.addEventListener('message', (e) => { if (e.data.type !== 'idle') return; stop.hidden = true; hint.textContent = ${json(BOX_HINT)}; });
   ${box.focus === 'sql' ? 'ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);' : box.focus === 'search' ? 'if (term) { term.focus(); term.select(); }' : ''}
 })();`;
 }

@@ -2,6 +2,24 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - Unreleased
+
+### Added
+- **Production** connections are marked in red, and changes are confirmed before they run, with a warning for `DELETE` or `UPDATE` without `WHERE`, `DROP` and `TRUNCATE`.
+- **Read-only** connections refuse every change.
+- **Stop** a running query, in the editor, above a table or in the notification.
+- **Query History** and **Saved Queries**.
+- **SSH login as in the terminal:** names from `~/.ssh/config`, the SSH agent, and jump hosts.
+- **Import and Export on Server without SSH settings** when VS Code already runs on that machine, for example in a Remote-SSH window.
+
+### Changed
+- **Find databases…** in the connect form (before: Find in Docker…) also lists databases that run on the machine without Docker.
+- The extension is one file now, so it installs faster and takes much less space.
+- Every release is tested with MySQL, MariaDB, PostgreSQL, SQL Server, MongoDB and Redis on Linux before it is published.
+
+### Not yet checked
+- Windows.
+
 ## [0.6.1] - 2026-12-19
 
 ### Added

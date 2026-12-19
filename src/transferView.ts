@@ -9,7 +9,7 @@ import { Driver } from './drivers';
 import { readDump } from './schemaDump';
 import { Conflict, Transfer, TransferColumn } from './transfer';
 import { OracleTransfer } from './transferMore';
-import { ConnectionConfig } from './types';
+import { ConnectionConfig, nameOf } from './types';
 
 const MAX_WHOLE = 100 * 1024 * 1024;
 
@@ -358,7 +358,7 @@ export async function importTable(cfg: ConnectionConfig, driver: Driver, db: str
     `\nFirst rows:\n${preview}`,
     '\nAll rows are imported together. If one fails, nothing is imported.',
   ].filter(Boolean).join('\n');
-  if ((await vscode.window.showWarningMessage(`Import into "${name}" on ${cfg.name}?`, { modal: true, detail }, 'Import')) !== 'Import') return false;
+  if ((await vscode.window.showWarningMessage(`Import into "${name}" on ${nameOf(cfg)}?`, { modal: true, detail }, 'Import')) !== 'Import') return false;
 
   return work(`Import into ${name}`, (progress, token) => session(driver, db, token, async (t) => {
     const cols = map.map((m) => m.col);
@@ -467,7 +467,7 @@ export async function importSql(cfg: ConnectionConfig, driver: Driver, db: strin
     other.count ? `WARNING: the file names databases or schemas itself, so it can change more than "${db}":\n${other.first.join('\n')}` : '',
     atOnce ? 'If one statement fails, nothing is saved.' : 'If one statement fails, the ones before it stay saved. This cannot be undone.',
   ].filter(Boolean).join('\n\n');
-  if ((await vscode.window.showWarningMessage(`Run this file on "${db}" (${cfg.name})?`, { modal: true, detail }, 'Run')) !== 'Run') return false;
+  if ((await vscode.window.showWarningMessage(`Run this file on "${db}" (${nameOf(cfg)})?`, { modal: true, detail }, 'Run')) !== 'Run') return false;
   await work(`Run ${path.basename(file)} on ${db}`, (progress, token) => session(driver, db, token, async (t) => {
     const now = await fs.promises.stat(file);
     if (now.size !== stat.size || now.mtimeMs !== stat.mtimeMs) throw new Error('Nothing was run. The file changed after it was read. Import it again.');

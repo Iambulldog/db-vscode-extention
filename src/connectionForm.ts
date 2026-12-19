@@ -1,9 +1,10 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { ConnectionStore } from './connectionStore';
-import { findContainers, innerPort } from './docker';
+import { findDatabases, innerPort } from './docker';
 import { testConnection } from './drivers';
 import { maskSecrets } from './mask';
+import { sshAliases } from './sshConfig';
 import { ConnectionConfig, DEFAULT_PORTS, DbType, TYPE_LABELS, hostProblem } from './types';
 
 const panels = new Map<string, vscode.WebviewPanel>();
@@ -74,6 +75,8 @@ export function openConnectionForm(
       ssl: data.ssl,
       sslAllowSelfSigned: !!data.sslSelfSigned,
       authSource: data.type === 'mongodb' ? data.authSource.trim() || 'admin' : undefined,
+      production: !!data.production,
+      readOnly: !!data.readOnly,
       ssh: data.sshEnabled
         ? {
             enabled: true,
@@ -94,14 +97,32 @@ export function openConnectionForm(
     const bad = hostProblem(cfg.host) || (cfg.ssh?.enabled ? hostProblem(cfg.ssh.host) : undefined);
     if (bad) return void panel.webview.postMessage({ cmd: 'status', ok: false, text: bad });
     const secrets = [cfg.password, cfg.ssh?.password, cfg.ssh?.passphrase];
-    if (msg.cmd === 'docker') {
+    if (msg.cmd === 'find') {
       const place = cfg.ssh ? cfg.ssh.host : vscode.env.remoteName ? 'the remote machine of this window' : 'this computer';
       try {
-        const list = await findContainers(cfg);
-        if (!list.length) return void panel.webview.postMessage({ cmd: 'status', ok: false, text: `No running database container was found on ${place}.` });
-        const items = list.map((c) => ({ label: c.name, description: `${TYPE_LABELS[c.type!]} · ${c.image}`, detail: c.server ? undefined : 'Runs another program, so it may not be the database itself', c }));
-        const pick = (await vscode.window.showQuickPick(items, { placeHolder: `Database containers on ${place}`, matchOnDescription: true }))?.c;
-        panel.webview.postMessage(pick ? { cmd: 'container', name: pick.name, type: pick.type, port: innerPort(pick) } : { cmd: 'clear' });
+        const { containers, listeners, noDocker } = await findDatabases(cfg);
+        if (!containers.length && !listeners.length) {
+          return void panel.webview.postMessage({ cmd: 'status', ok: false, text: `No running database was found on ${place}.${noDocker ? `\n${noDocker}` : ''}` });
+        }
+        type Item = vscode.QuickPickItem & { found?: object };
+        const items: Item[] = [
+          ...(containers.length ? [{ label: 'Docker', kind: vscode.QuickPickItemKind.Separator }] : []),
+          ...containers.map((c): Item => ({
+            label: c.name,
+            description: `${TYPE_LABELS[c.type!]} · ${c.image}`,
+            detail: c.server ? undefined : 'Runs another program, so it may not be the database itself',
+            found: { container: c.name, name: c.name, type: c.type, port: innerPort(c) },
+          })),
+          ...(listeners.length ? [{ label: 'Running on the machine', kind: vscode.QuickPickItemKind.Separator }] : []),
+          ...listeners.map((l): Item => ({
+            label: `${TYPE_LABELS[l.type]} · port ${l.port}`,
+            description: `${l.host}${l.program ? ` · ${l.program}` : ''}`,
+            detail: l.sure ? undefined : 'A guess from the port number',
+            found: { container: '', name: '', host: l.host, type: l.type, port: l.port },
+          })),
+        ];
+        const pick = await vscode.window.showQuickPick(items, { placeHolder: `Databases on ${place}${noDocker ? ' (Docker could not be read)' : ''}`, matchOnDescription: true });
+        panel.webview.postMessage(pick?.found ? { cmd: 'found', ...pick.found } : { cmd: 'clear' });
       } catch (e) {
         panel.webview.postMessage({ cmd: 'status', ok: false, text: maskSecrets((e as Error).message, secrets) });
       }
@@ -137,11 +158,13 @@ interface FormData {
   ssl: boolean;
   sslSelfSigned: boolean;
   authSource: string;
+  production: boolean;
+  readOnly: boolean;
   sshEnabled: boolean;
   sshHost: string;
   sshPort: string;
   sshUsername: string;
-  sshAuth: 'password' | 'key';
+  sshAuth: 'password' | 'key' | 'config';
   sshPassword: string;
   sshPassphrase: string;
   sshKeyPath: string;
@@ -154,6 +177,8 @@ function esc(s: unknown) {
 
 function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>, editing: boolean, folders: string[]) {
   const ssh = c.ssh;
+  const aliases = sshAliases();
+  const auth = ssh?.authMethod ?? (aliases.length ? 'config' : 'password');
   const types = (Object.keys(TYPE_LABELS) as DbType[])
     .map(
       (t) =>
@@ -205,6 +230,11 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     <datalist id="folders">${folders.map((f) => `<option value="${esc(f)}"></option>`).join('')}</datalist>
   </div>
 
+  <div class="row">
+    <label>Safety</label><span class="check"><input type="checkbox" id="production" ${c.production ? 'checked' : ''}><label for="production">Production: mark it in red and ask before changes</label></span>
+    <label></label><span class="check"><input type="checkbox" id="readOnly" ${c.readOnly ? 'checked' : ''}><label for="readOnly">Read-only: refuse every change</label></span>
+  </div>
+
   <div class="section">
     <label>Server Type</label>
     <div class="tabs" id="types">${types}</div>
@@ -214,7 +244,7 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     <label class="req" for="host">Host</label><input type="text" id="host" value="${esc(c.host)}" ${c.container ? 'disabled' : ''}>
     <label class="req" for="port">Port</label>
     <div class="port"><button type="button" id="dec">−</button><input type="number" id="port" value="${esc(c.port)}"><button type="button" id="inc">+</button></div>
-    <label></label><span class="check"><button type="button" class="btn secondary" id="docker">Find in Docker…</button><button type="button" class="btn secondary" id="noDocker">Type an address</button></span>
+    <label></label><span class="check"><button type="button" class="btn secondary" id="docker">Find databases…</button><button type="button" class="btn secondary" id="noDocker">Type an address</button></span>
     <label></label><span id="dockerNote" style="opacity:.7;font-size:12px">Docker container. Its address is looked up each time you connect; the port is the one inside the container.</span>
   </div>
   <div class="row">
@@ -242,19 +272,20 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
   </div>
   <div id="sshBox" style="display:${ssh?.enabled ? 'block' : 'none'}">
     <div class="row">
-      <label class="req" for="sshHost">SSH Host</label><input type="text" id="sshHost" value="${esc(ssh?.host)}">
+      <label class="req" for="sshHost">SSH Host</label><input type="text" id="sshHost" list="sshAliases" value="${esc(ssh?.host)}" ${aliases.length ? 'placeholder="Address, or a name from ~/.ssh/config"' : ''}>
+      <datalist id="sshAliases">${aliases.map((a) => `<option value="${esc(a)}"></option>`).join('')}</datalist>
       <label for="sshPort">SSH Port</label><input type="number" id="sshPort" value="${esc(ssh?.port ?? 22)}">
     </div>
     <div class="row">
-      <label class="req" for="sshUsername">SSH User</label><input type="text" id="sshUsername" value="${esc(ssh?.username)}">
+      <label for="sshUsername" id="sshUserLabel">SSH User</label><input type="text" id="sshUsername" value="${esc(ssh?.username)}">
       <label for="sshAuth">Auth</label>
-      <select id="sshAuth"><option value="password" ${ssh?.authMethod !== 'key' ? 'selected' : ''}>Password</option><option value="key" ${ssh?.authMethod === 'key' ? 'selected' : ''}>Private key</option></select>
+      <select id="sshAuth">${([['config', 'SSH config, agent or usual keys'], ['key', 'Private key'], ['password', 'Password']] as const).map(([v, t]) => `<option value="${v}" ${v === auth ? 'selected' : ''}>${t}</option>`).join('')}</select>
     </div>
     <div class="row" id="sshPwRow">
       <label for="sshPassword">SSH Password</label><input type="password" id="sshPassword" placeholder="${editing && ssh ? '(unchanged)' : ''}">
     </div>
     <div class="row" id="sshKeyRow">
-      <label for="sshKeyPath">Key File</label><input type="text" id="sshKeyPath" value="${esc(ssh?.privateKeyPath)}" placeholder="~/.ssh/id_ed25519">
+      <label for="sshKeyPath" id="sshKeyLabel">Key File</label><input type="text" id="sshKeyPath" value="${esc(ssh?.privateKeyPath)}" placeholder="~/.ssh/id_ed25519">
       <label for="sshPassphrase">Passphrase</label><input type="password" id="sshPassphrase" placeholder="${editing && ssh ? '(unchanged)' : ''}">
     </div>
   </div>
@@ -302,19 +333,31 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
   syncDocker();
   $('docker').onclick = () => {
     if ($('sshEnabled').checked && !$('sshHost').value) return status(false, 'SSH host is required');
-    status(true, 'Looking for containers…'); vscode.postMessage({ cmd: 'docker', data: data() });
+    status(true, 'Looking for databases…'); vscode.postMessage({ cmd: 'find', data: data() });
   };
-  $('noDocker').onclick = () => { container = ''; $('host').value = '127.0.0.1'; syncDocker(); $('host').focus(); };
-  const useContainer = (m) => {
+  // what a choice filled in is taken back before the next one, unless it was changed by hand
+  let filled = [];
+  const fill = (id, value) => {
+    const key = $(id).type === 'checkbox' ? 'checked' : 'value';
+    filled.push({ id, key, before: $(id)[key], value });
+    $(id)[key] = value;
+  };
+  const takeBack = () => {
+    for (const x of filled) if ($(x.id)[x.key] === x.value) $(x.id)[x.key] = x.before;
+    filled = [];
+  };
+  $('noDocker').onclick = () => { takeBack(); syncType(); container = ''; $('host').value = '127.0.0.1'; syncDocker(); $('host').focus(); };
+  const useFound = (m) => {
+    takeBack();
     document.querySelector('.tab[data-type="' + m.type + '"]').click();
-    container = m.name;
-    $('host').value = m.name; $('port').value = m.port; $('socketPath').value = '';
-    if (!$('name').value) $('name').value = m.name;
-    if ($('username').value === 'root' && m.type !== 'mysql' && m.type !== 'mariadb') $('username').value = { postgres: 'postgres', sqlserver: 'sa' }[m.type] || '';
+    container = m.container;
+    $('host').value = m.container || m.host; $('port').value = m.port; $('socketPath').value = '';
+    if (!$('name').value && m.name) fill('name', m.name);
+    if ($('username').value === 'root' && m.type !== 'mysql' && m.type !== 'mariadb') fill('username', { postgres: 'postgres', sqlserver: 'sa' }[m.type] || '');
     // database images have no certificate that could be checked, and this way is inside one machine
-    $('ssl').checked = m.type === 'sqlserver'; $('sslSelfSigned').checked = m.type === 'sqlserver';
+    if (container) { fill('ssl', m.type === 'sqlserver'); fill('sslSelfSigned', m.type === 'sqlserver'); }
     syncType(); syncDocker();
-    status(true, 'Container chosen. Check the user name, type the password and test the connection.' + (m.type === 'sqlserver' ? '' : ' SSL was turned off, because database containers normally do not have it.'));
+    status(true, 'Database chosen. Check the user name, type the password and test the connection.' + (!container || m.type === 'sqlserver' ? '' : ' SSL was turned off, because database containers normally do not have it.'));
     $('username').focus();
   };
   let sshSecretChanged = false;
@@ -322,8 +365,13 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
   const syncSsh = () => {
     $('sshBox').style.display = $('sshEnabled').checked ? 'block' : 'none';
     const key = $('sshAuth').value === 'key';
-    $('sshPwRow').style.display = key ? 'none' : 'grid';
-    $('sshKeyRow').style.display = key ? 'grid' : 'none';
+    const config = $('sshAuth').value === 'config';
+    $('sshPwRow').style.display = key || config ? 'none' : 'grid';
+    $('sshKeyRow').style.display = key || config ? 'grid' : 'none';
+    $('sshKeyPath').style.display = $('sshKeyLabel').style.display = config ? 'none' : '';
+    $('sshUserLabel').className = config ? '' : 'req';
+    $('sshUsername').placeholder = config ? 'From ~/.ssh/config' : '';
+    $('sshPassphrase').placeholder = config ? 'Only for a locked key that is not in the agent' : ${JSON.stringify(editing && ssh ? '(unchanged)' : '')};
   };
   $('sshEnabled').onchange = syncSsh; $('sshAuth').onchange = syncSsh; syncSsh(); syncType();
   $('dec').onclick = () => $('port').value = Math.max(1, Number($('port').value) - 1);
@@ -333,7 +381,7 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     host: $('host').value, container, port: $('port').value, username: $('username').value,
     password: $('password').value, passwordChanged,
     database: $('database').value, socketPath: $('socketPath').value,
-    connectTimeout: $('connectTimeout').value, ssl: $('ssl').checked, sslSelfSigned: $('sslSelfSigned').checked, authSource: $('authSource').value,
+    connectTimeout: $('connectTimeout').value, ssl: $('ssl').checked, sslSelfSigned: $('sslSelfSigned').checked, production: $('production').checked, readOnly: $('readOnly').checked, authSource: $('authSource').value,
     sshEnabled: $('sshEnabled').checked, sshHost: $('sshHost').value, sshPort: $('sshPort').value,
     sshUsername: $('sshUsername').value, sshAuth: $('sshAuth').value, sshPassword: $('sshPassword').value,
     sshPassphrase: $('sshPassphrase').value, sshKeyPath: $('sshKeyPath').value, sshSecretChanged,
@@ -348,7 +396,7 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
   window.addEventListener('message', (e) => {
     if (e.data.cmd === 'status') status(e.data.ok, e.data.text);
     if (e.data.cmd === 'clear') $('status').className = '';
-    if (e.data.cmd === 'container') useContainer(e.data);
+    if (e.data.cmd === 'found') useFound(e.data);
   });
 </script>
 </body></html>`;

@@ -2,16 +2,19 @@ import * as vscode from 'vscode';
 import { actionLog } from './actionLog';
 import { NEW_TYPES, RedisSession, createKey, deleteKeys, groupKeys, keySummary, readKey, renameKey, scanKeys, setTtl, writeItem } from './redisKeys';
 import { Host, openPanel, page } from './structureView';
-import { ConnectionConfig } from './types';
+import { ConnectionConfig, nameOf } from './types';
 
 /** open pages, to show another key in a page that is already there */
 const pages = new Map<string, (key: string) => void>();
 const LOAD = 10_000;
+/** open sessions by connection; they are closed when its settings change */
+const sessions = new Map<string, Set<() => void>>();
+export const dropRedisSessions = (connectionId: string) => sessions.get(connectionId)?.forEach((f) => f());
 
 /** Keys of one Redis database as a tree, with an editor for the chosen key. */
 export function openRedisBrowser(host: Host, cfg: ConnectionConfig, db: string, key?: string) {
   const id = JSON.stringify([cfg.id, db]);
-  const panel = openPanel('redis', { connectionId: cfg.id, database: db }, `${cfg.name} / db${db}`, 'key');
+  const panel = openPanel('redis', { connectionId: cfg.id, database: db }, `${nameOf(cfg)} / db${db}`, 'key');
   if (!panel) {
     if (key !== undefined) pages.get(id)?.(key);
     return;
@@ -41,7 +44,10 @@ export function openRedisBrowser(host: Host, cfg: ConnectionConfig, db: string, 
     void s?.then((x) => x.close()).catch(() => undefined);
   };
   pages.set(id, (k) => void view.postMessage({ type: 'select', key: k }));
+  if (!sessions.has(cfg.id)) sessions.set(cfg.id, new Set());
+  sessions.get(cfg.id)!.add(drop);
   panel.onDidDispose(() => {
+    sessions.get(cfg.id)?.delete(drop);
     closed = true;
     pages.delete(id);
     drop();
@@ -52,8 +58,8 @@ export function openRedisBrowser(host: Host, cfg: ConnectionConfig, db: string, 
     return v;
   };
   const item = (v: unknown) => (v === undefined || v === null ? undefined : (v as unknown[]).map((x) => str(x)));
-  const confirm = async (text: string, detail: string) => (await vscode.window.showWarningMessage(text, { modal: true, detail }, 'Delete')) === 'Delete';
-  const where = `${cfg.name} / db${db}`;
+  const confirm = async (text: string, detail: string, button = 'Delete') => (await vscode.window.showWarningMessage(text, { modal: true, detail }, button)) === button;
+  const where = `${nameOf(cfg)} / db${db}`;
 
   type Args = Record<string, unknown>;
   /** each returns the answer for the page; `log` writes a line without values, which may be secrets */
@@ -130,6 +136,10 @@ export function openRedisBrowser(host: Host, cfg: ConnectionConfig, db: string, 
     tail = tail.then(async () => {
       const t0 = Date.now();
       try {
+        const a = m.args ?? {};
+        // deleting asks by itself
+        const what = m.op === 'write' && a.now ? 'Save this value' : ({ create: 'Add this key', rename: 'Rename this key', ttl: 'Change the time limit' } as Record<string, string>)[m.op!];
+        if (what && host.production(cfg.id) && !(await confirm(`${what} on PRODUCTION?`, `${where}\n\nKey: ${String(a.key).slice(0, 300)}`, 'Continue'))) throw new Error('Nothing was changed.');
         const value = await op(m.args ?? {}, await connect(), (action, result) => actionLog.log(action, result, Date.now() - t0));
         void view.postMessage({ type: 'reply', id: m.id, value });
       } catch (e) {
@@ -142,7 +152,7 @@ export function openRedisBrowser(host: Host, cfg: ConnectionConfig, db: string, 
       }
     });
   });
-  view.html = page('Redis keys', HTML, `const groupKeys = ${groupKeys.toString()};\n${JS}`, { where, types: NEW_TYPES });
+  view.html = page('Redis keys', HTML, `const groupKeys = ${groupKeys.toString()};\n${JS}`, { where, types: NEW_TYPES }, cfg.production);
 }
 
 const HTML = `

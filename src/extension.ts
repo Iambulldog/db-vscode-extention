@@ -1,8 +1,10 @@
 import * as vscode from 'vscode';
 import { openConnectionForm } from './connectionForm';
 import { ConnectionStore } from './connectionStore';
-import { ConnectionConfig, QueryResult } from './types';
-import { BatchError, DriverPool, RowUpdate } from './drivers';
+import { ConnectionConfig, QueryResult, nameOf } from './types';
+import { BatchError, DriverPool, RowUpdate, Run } from './drivers';
+import { effectOf } from './guard';
+import { QueryHistory, SavedQuery } from './history';
 import { displayName } from './names';
 import { setHostTrust } from './tunnel';
 import { actionLog } from './actionLog';
@@ -14,7 +16,7 @@ import { exportDatabase, exportShown, exportTable, importSql, importTable } from
 import { SqlExpr, sqlExpr } from './cellTools';
 import { CellEdit, NEW_ROWS, ResultBlock, RunRequest, showResults } from './resultView';
 import { openMongoBrowser } from './mongoView';
-import { openRedisBrowser } from './redisView';
+import { dropRedisSessions, openRedisBrowser } from './redisView';
 import { Host, openInspector, openSchemaEditor, openTableEditor } from './structureView';
 import { Assist } from './suggest';
 import { readsWholeRows, sortOf, withOrder, withSearch, withoutLimit } from './tableQuery';
@@ -47,6 +49,7 @@ function pageSize(): number {
   return Number.isInteger(n) ? Math.min(Math.max(n, 1), 1000) : 100;
 }
 
+const READ_ONLY = 'This connection is read-only. To allow changes, edit the connection and turn off "Read-only".';
 const CONTROL = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
 
 interface QueryTarget {
@@ -86,12 +89,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     if (!ed || !QUERY_LANGS.includes(ed.document.languageId)) return status.hide();
     const t = targets.get(ed.document.uri.toString());
     const cfg = t && store.get(t.connectionId);
-    status.text = cfg ? `$(database) ${cfg.name}${t!.database ? ' / ' + t!.database : ''}` : '$(database) Select connection';
+    status.text = cfg ? `$(database) ${nameOf(cfg)}${t!.database ? ' / ' + t!.database : ''}` : '$(database) Select connection';
+    status.backgroundColor = cfg?.production ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
     status.show();
   };
 
   const pickTarget = async (): Promise<QueryTarget | undefined> => {
-    const items = store.list().map((c) => ({ label: c.name, description: `${c.username}@${c.host}:${c.port}`, id: c.id }));
+    const items = store.list().map((c) => ({ label: nameOf(c), description: `${c.username}@${c.host}:${c.port}`, id: c.id }));
     if (!items.length) {
       vscode.window.showWarningMessage('No connections yet. Add one first.');
       return;
@@ -195,36 +199,95 @@ export function activate(ctx: vscode.ExtensionContext) {
     return m[4];
   };
 
+  /** statements that run now */
+  const running = new Map<Run, { title: string; stop(): void }>();
+  const showRunning = () => void vscode.commands.executeCommand('setContext', 'dbConnect.running', running.size > 0);
+
+  /** Offer to stop a run; the notification only appears when it takes long. */
+  const startStop = (run: Run, title: string, cancel: () => void) => {
+    let done = () => undefined as void;
+    const ended = new Promise<void>((r) => (done = r));
+    const timer = setTimeout(() => {
+      void vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true }, (_p, token) => {
+        token.onCancellationRequested(() => running.get(run)?.stop());
+        return ended;
+      });
+    }, 1500);
+    running.set(run, { title, stop: () => { if (!run.stopped) { run.stopped = true; cancel(); } } });
+    ends.set(run, () => { clearTimeout(timer); done(); });
+    showRunning();
+  };
+  const ends = new WeakMap<Run, () => void>();
+  const endStop = (run: Run) => {
+    ends.get(run)?.();
+    if (running.delete(run)) showRunning();
+  };
+  const stopQuery = async () => {
+    const list = [...running.values()];
+    const one = list.length < 2 ? list[0] : (await vscode.window.showQuickPick(list.map((x) => ({ label: x.title, x })), { placeHolder: 'Stop which query?' }))?.x;
+    one?.stop();
+  };
+
+  /** On production, a statement that writes is shown once more before it runs. */
+  const mayRun = async (cfg: ConnectionConfig, database: string | undefined, sqls: string[]): Promise<boolean> => {
+    if (!cfg.production || cfg.readOnly) return true;
+    const list = sqls.map((sql) => ({ sql, ...effectOf(cfg.type, sql) })).filter((x) => x.write);
+    if (!list.length) return true;
+    const shown = list.slice(0, 8).map((x) => `${x.danger ? `⚠ ${x.danger}\n` : ''}${actionLog.mask(x.sql).replace(/\s+/g, ' ').trim().slice(0, 300)}`);
+    const hidden = list.slice(8);
+    if (hidden.length) shown.push(`… and ${hidden.length} more${hidden.some((x) => x.danger) ? `. ⚠ Among them: ${[...new Set(hidden.map((x) => x.danger).filter(Boolean))].join('; ')}` : ''}`);
+    const answer = await vscode.window.showWarningMessage(
+      `Run ${list.length} statement(s) that change data or structure on PRODUCTION "${cfg.name}"${database ? ` / ${database}` : ''}?`,
+      { modal: true, detail: shown.join('\n\n') },
+      'Run on Production',
+    );
+    return answer === 'Run on Production';
+  };
+
   const runSql = async (target: QueryTarget, sqls: string[], title: string, tableEdit?: TableView): Promise<ResultBlock[]> => {
     const cfg = await store.getWithPassword(target.connectionId);
     if (!cfg) return [];
+    if (!(await mayRun(cfg, target.database ?? cfg.database, sqls))) return [];
     const blocks: ResultBlock[] = [];
+    const run: Run = { stopped: false };
+    let cancelling: Promise<unknown> | undefined;
     actionLog.revealOnce();
     await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Window, title: `Running on ${cfg.name}…` },
+      { location: vscode.ProgressLocation.Window, title: `Running on ${nameOf(cfg)}…` },
       async () => {
         try {
           const driver = await getDriver(cfg);
+          startStop(run, `${title} on ${nameOf(cfg)}`, () => {
+            cancelling = driver.cancel?.(run).catch((e) => {
+              actionLog.log('Stop the query', (e as Error).message, 0, false);
+              void vscode.window.showErrorMessage(`The query could not be stopped. ${actionLog.mask((e as Error).message)}`);
+            });
+          });
           const standard = tableEdit && target.database !== undefined ? driver.previewQuery(tableEdit.table, pageSize(), target.database) : undefined;
           // a USE or SELECT n holds until the end of this run; the next run starts from the document's own database again
           let current = target.database;
           for (const sql of sqls) {
             const t0 = Date.now();
             try {
-              const block: ResultBlock = { sql, result: await driver.query(sql, current, sql === standard ? { preview: true } : undefined) };
+              const block: ResultBlock = { sql, result: await driver.query(sql, current, { preview: sql === standard, run }) };
               blocks.push(block);
               actionLog.log(sql, summary(block.result!), Date.now() - t0);
               if (block.result?.notice) {
                 actionLog.log(sql, 'Warning: ' + block.result.notice, Date.now() - t0, false);
                 void vscode.window.showWarningMessage(block.result.notice);
               }
+              if (run.stopped) break;
               current = block.result?.database ?? switchedTo(cfg.type, sql) ?? current;
             } catch (e) {
-              blocks.push({ sql, error: (e as Error).message });
-              actionLog.log(sql, (e as Error).message, Date.now() - t0, false);
+              const text = run.stopped && !/^Stopped by you/.test((e as Error).message) ? `Stopped by you. ${(e as Error).message}` : (e as Error).message;
+              blocks.push({ sql, error: text });
+              actionLog.log(sql, text, Date.now() - t0, false);
               break;
             }
           }
+          // a stop that is still on its way must not hit the next statement
+          await cancelling;
+          endStop(run);
           if (tableEdit && target.database !== undefined && blocks[0]?.result) {
             const t0 = Date.now();
             const name = driver.displayName(tableEdit.table);
@@ -264,11 +327,13 @@ export function activate(ctx: vscode.ExtensionContext) {
           }
         } catch (e) {
           blocks.push({ sql: sqls.join(';\n'), error: (e as Error).message });
+        } finally {
+          endStop(run);
         }
       },
     );
     if (!tableEdit) {
-      showResults(title, blocks, undefined, undefined, { backslash: cfg.type === 'mysql' || cfg.type === 'mariadb', export: (bi) => exportShown('result', blocks[bi].result!.columns, blocks[bi].result!.rows, cfg.type === 'postgres' ? 'postgres' : 'mysql') });
+      showResults(title, blocks, undefined, undefined, { connection: cfg, backslash: cfg.type === 'mysql' || cfg.type === 'mariadb', export: (bi) => exportShown('result', blocks[bi].result!.columns, blocks[bi].result!.rows, cfg.type === 'postgres' ? 'postgres' : 'mysql') });
       return blocks;
     }
     const onApply = (bi: number, edits: CellEdit[]) => applyEdits(target, tableEdit, sqls, title, blocks, bi, edits);
@@ -324,6 +389,8 @@ export function activate(ctx: vscode.ExtensionContext) {
       },
     };
     showResults(title, blocks, onApply, box, {
+      connection: cfg,
+      stop: stopQuery,
       backslash: cfg.type === 'mysql' || cfg.type === 'mariadb',
       export: async (bi) => {
         const r = blocks[bi].result!;
@@ -389,7 +456,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     const name = driver.displayName(view.table);
     const list = keys.slice(0, 20).map((k) => `DELETE FROM ${name} WHERE ${whereOf(k)}`).join('\n') + (keys.length > 20 ? `\n… and ${keys.length - 20} more` : '');
     const answer = await vscode.window.showWarningMessage(
-      `Delete ${keys.length} row(s) from "${name}" on ${cfg.name}?`,
+      `Delete ${keys.length} row(s) from "${name}" on ${nameOf(cfg)}?`,
       { modal: true, detail: `This cannot be undone. Rows of other tables that refer to them may be deleted too (ON DELETE CASCADE). If one row fails, nothing is deleted.\n\n${list}` },
       'Delete',
     );
@@ -483,7 +550,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       ? 'All rows are saved together. If one fails, nothing is saved.'
       : 'WARNING: this database cannot undo a batch. If one row fails, the rows before it stay saved.';
     const answer = await vscode.window.showWarningMessage(
-      `${what[0].toUpperCase()}${what.slice(1)} ${changed.length ? 'of' : 'to'} "${name}" on ${cfg.name}?`,
+      `${what[0].toUpperCase()}${what.slice(1)} ${changed.length ? 'of' : 'to'} "${name}" on ${nameOf(cfg)}?`,
       { modal: true, detail: `${warning}\n\n${items.map(sqlOf).join('\n')}` },
       'Apply',
     );
@@ -566,6 +633,7 @@ export function activate(ctx: vscode.ExtensionContext) {
   };
 
   const host: Host = {
+    production: (id) => !!store.get(id)?.production,
     open: async (id) => {
       const cfg = await store.getWithPassword(id);
       if (!cfg) throw new Error('This connection was deleted.');
@@ -578,6 +646,30 @@ export function activate(ctx: vscode.ExtensionContext) {
       await vscode.window.showTextDocument(doc);
       updateStatus();
     },
+  };
+  const history = new QueryHistory(ctx.globalState);
+  /** what an editor would run: the selection, or everything */
+  const queryOf = (ed: vscode.TextEditor) => {
+    const t = targets.get(ed.document.uri.toString());
+    return {
+      sql: ed.selection.isEmpty ? ed.document.getText() : ed.document.getText(ed.selection),
+      connectionId: t?.connectionId ?? '',
+      connection: (t && store.get(t.connectionId)?.name) ?? '(no connection)',
+      database: t?.database,
+      language: ed.document.languageId,
+    };
+  };
+  const openSaved = async (q: SavedQuery | undefined) => {
+    if (!q) return;
+    const doc = await vscode.workspace.openTextDocument({ language: QUERY_LANGS.includes(q.language) ? q.language : 'sql', content: q.sql });
+    if (store.get(q.connectionId)) targets.set(doc.uri.toString(), { connectionId: q.connectionId, database: q.database });
+    await vscode.window.showTextDocument(doc);
+    updateStatus();
+  };
+  const changedSettings = async (id: string) => {
+    dropRedisSessions(id);
+    await tree.reconnect(id);
+    updateStatus();
   };
   const isMy = (t: ConnectionConfig['type']) => t === 'mysql' || t === 'mariadb';
 
@@ -644,7 +736,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     }),
     vscode.commands.registerCommand('dbConnect.editConnection', (n?: DbNode) => {
       const cfg = nodeArg(n) && store.get(nodeArg(n)!);
-      if (cfg) openConnectionForm(store, cfg, (saved) => tree.reconnect(saved.id));
+      if (cfg) openConnectionForm(store, cfg, (saved) => changedSettings(saved.id));
     }),
     vscode.commands.registerCommand('dbConnect.deleteConnection', async (n?: DbNode) => {
       const cfg = nodeArg(n) && store.get(nodeArg(n)!);
@@ -713,6 +805,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         const cfg = n?.connectionId ? await store.getWithPassword(n.connectionId) : undefined;
         if (!cfg || n?.database === undefined) return;
         const forTable = name === 'exportTable' || name === 'importTable';
+        if (cfg.readOnly && name.startsWith('import')) return void vscode.window.showInformationMessage(READ_ONLY);
         if (forTable && !n.table) return;
         // the page of a collection has Import and Export, with its filter
         if (cfg.type === 'mongodb' && forTable) return openMongoBrowser(host, cfg, n.database, n.table!);
@@ -726,13 +819,13 @@ export function activate(ctx: vscode.ExtensionContext) {
         if (cfg.type === 'mongodb') {
           const open = () => driver.mongoDb!(db);
           if (name === 'exportDatabase') return exportMongo(open, db);
-          if (await importMongo(open, db, cfg.name)) tree.refresh();
+          if (await importMongo(open, db, nameOf(cfg))) tree.refresh();
           return;
         }
         if (cfg.type === 'redis') {
           const open = () => driver.redisSession!(db);
           if (name === 'exportTable' || name === 'exportDatabase') return exportRedis(open, db, n.table);
-          if (await importRedis(open, db, cfg.name)) tree.refresh();
+          if (await importRedis(open, db, nameOf(cfg))) tree.refresh();
           return;
         }
         if (name === 'exportTable') return exportTable({ cfg, driver, db: n.database, table: n.table! });
@@ -746,6 +839,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         const cfg = n?.connectionId ? await store.getWithPassword(n.connectionId) : undefined;
         if (!cfg || n?.database === undefined) return;
         const open = () => getDriver(cfg);
+        if (cfg.readOnly && name === 'importOnServer') return void vscode.window.showInformationMessage(READ_ONLY);
         if (name === 'importOnServer') await importOnServer(cfg, open, n.database);
         else if (name === 'exportOnServer') await exportOnServer(cfg, open, n.database);
         else openServerJobs(cfg, open);
@@ -820,7 +914,20 @@ export function activate(ctx: vscode.ExtensionContext) {
       const sqls = splitSql(text, store.get(target.connectionId)?.type);
       if (!sqls.length) return;
       if (!(await ensureDatabase(target))) return;
+      await history.add({ ...queryOf(ed), sql: text });
       await runSql(target, sqls, 'Query Result');
+    }),
+    vscode.commands.registerCommand('dbConnect.stopQuery', stopQuery),
+    vscode.commands.registerCommand('dbConnect.queryHistory', async () => openSaved(await history.pick(false))),
+    vscode.commands.registerCommand('dbConnect.savedQueries', async () => openSaved(await history.pick(true))),
+    vscode.commands.registerCommand('dbConnect.saveQuery', async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed || !QUERY_LANGS.includes(ed.document.languageId)) return void vscode.window.showInformationMessage('Open a query editor first.');
+      try {
+        if (await history.save(queryOf(ed))) void vscode.window.showInformationMessage('Query saved. Find it under "Saved Queries".');
+      } catch (e) {
+        void vscode.window.showErrorMessage((e as Error).message);
+      }
     }),
     vscode.window.registerWebviewViewProvider(ActionLogViewId, actionLog, { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.commands.registerCommand('dbConnect.forgetSshHost', async () => {

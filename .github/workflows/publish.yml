@@ -7,17 +7,22 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   publish:
+    needs: test # nothing is published when a test fails
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: npm ci --ignore-scripts
-      - run: npx tsc -p .
       - name: Publish with trusted publishing (OIDC)
         run: npx --yes @vscode/vsce@4.1.1 publish --oidc --allow-missing-repository --skip-duplicate

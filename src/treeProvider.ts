@@ -89,9 +89,9 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode>, vscode.T
         const on = this.connected.has(cfg.id);
         item.iconPath = new vscode.ThemeIcon(
           'database',
-          on ? new vscode.ThemeColor('charts.green') : undefined,
+          cfg.production ? new vscode.ThemeColor('charts.red') : on ? new vscode.ThemeColor('charts.green') : undefined,
         );
-        item.description = this.versions.get(cfg.id) ?? TYPE_LABELS[cfg.type];
+        item.description = [cfg.production && 'PRODUCTION', cfg.readOnly && 'read-only', this.versions.get(cfg.id) ?? TYPE_LABELS[cfg.type]].filter(Boolean).join(' · ');
         item.tooltip = `${TYPE_LABELS[cfg.type]} · ${cfg.username}@${cfg.host}:${cfg.port}`;
         item.id = `conn:${cfg.id}`;
         break;

@@ -4,12 +4,14 @@ import { actionLog } from './actionLog';
 import type { Driver } from './drivers';
 import { loadTab, tabsFor } from './inspect';
 import { LoadedTable, buildAlter, ident, parseTable, readModel, str as myStrLiteral } from './tableModel';
-import { ConnectionConfig } from './types';
+import { ConnectionConfig, nameOf } from './types';
 
 /** What these pages need from the extension. */
 export interface Host {
   /** connection settings and an open driver; throws when the connection fails */
   open(connectionId: string): Promise<{ cfg: ConnectionConfig; driver: Driver }>;
+  /** is this connection marked as production now? */
+  production(connectionId: string): boolean;
   /** the structure changed: show it in the tree */
   changed(): void;
   /** put SQL into a new editor without running it */
@@ -68,7 +70,8 @@ export function openInspector(host: Host, cfg: ConnectionConfig, t: Target, labe
     `<header><div><div class="sub" id="conn"></div><h1 id="title"></h1></div><button id="reload">Refresh</button></header>
      <nav role="tablist" id="tabs"></nav><main id="body"></main>`,
     INSPECTOR_JS,
-    { tabs: tabsFor(cfg.type, t.table !== undefined), conn: cfg.name, title: label },
+    { tabs: tabsFor(cfg.type, t.table !== undefined), conn: nameOf(cfg), title: label },
+    cfg.production,
   );
 }
 
@@ -182,7 +185,7 @@ export async function openTableEditor(host: Host, cfg: ConnectionConfig, target:
     try {
       const lose = plan.dropped.length ? `Dropping ${plan.dropped.map((d) => `"${d}"`).join(', ')} deletes the data in ${plan.dropped.length === 1 ? 'that column' : 'those columns'} for good.\n\n` : '';
       const ok = await vscode.window.showWarningMessage(
-        `Change table "${table}" in ${target.database} on ${cfg.name}?`,
+        `Change table "${table}" in ${target.database} on ${nameOf(cfg)}?`,
         { modal: true, detail: `${lose}On a large table this can take long and block writes.\n\n${plan.sql.length > 3000 ? plan.sql.slice(0, 3000) + '\n… (the full statement is in the preview)' : plan.sql}` },
         'Apply',
       );
@@ -207,7 +210,7 @@ export async function openTableEditor(host: Host, cfg: ConnectionConfig, target:
       void view.postMessage({ type: 'busy', on: false });
     }
   });
-  view.html = page('table editor', TABLE_HTML, TABLE_JS, { schema: target.database, conn: cfg.name });
+  view.html = page('table editor', TABLE_HTML, TABLE_JS, { schema: target.database, conn: nameOf(cfg) }, cfg.production);
 }
 
 /** Character set and collation of a MySQL / MariaDB database. */
@@ -240,7 +243,7 @@ export function openSchemaEditor(host: Host, cfg: ConnectionConfig, target: Targ
     try {
       const sql = `ALTER DATABASE ${ident(db)} CHARACTER SET ${m.cs} COLLATE ${m.co}`;
       const ok = await vscode.window.showWarningMessage(
-        `Change schema "${db}" on ${cfg.name}?`,
+        `Change schema "${db}" on ${nameOf(cfg)}?`,
         { modal: true, detail: `Only tables created later use the new setting. Existing tables stay as they are.\n\n${sql}` },
         'Apply',
       );
@@ -256,17 +259,20 @@ export function openSchemaEditor(host: Host, cfg: ConnectionConfig, target: Targ
       busy = false;
     }
   });
-  view.html = page('schema editor', SCHEMA_HTML, SCHEMA_JS, { schema: db, conn: cfg.name });
+  view.html = page('schema editor', SCHEMA_HTML, SCHEMA_JS, { schema: db, conn: nameOf(cfg) }, cfg.production);
 }
 
 /** Safe inside a script element: "<" could otherwise close it. */
 const json = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
-export function page(title: string, body: string, script: string, data: unknown): string {
+/** a red line at the top, which changes nothing in the layout */
+export const PRODUCTION_CSS = `body::before { content: ''; position: fixed; inset: 0 0 auto 0; height: 4px; background: var(--vscode-errorForeground, red); z-index: 10; }`;
+
+export function page(title: string, body: string, script: string, data: unknown, production = false): string {
   const nonce = crypto.randomBytes(16).toString('hex');
   return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>${title}</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
-<style>${CSS}</style></head><body>${body}
+<style>${CSS}${production ? PRODUCTION_CSS : ''}</style></head><body>${body}
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const DATA = ${json(data)};

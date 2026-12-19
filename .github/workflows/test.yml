@@ -1,0 +1,55 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # throw-away databases that only exist during this run
+      DB_TEST_PASSWORD: Only-For-Tests-1
+    services:
+      mysql:
+        image: mysql:8
+        env: { MYSQL_ROOT_PASSWORD: Only-For-Tests-1 }
+        ports: ['3306:3306']
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -pOnly-For-Tests-1" --health-interval 5s --health-timeout 5s --health-retries 30
+      mariadb:
+        image: mariadb:11
+        env: { MARIADB_ROOT_PASSWORD: Only-For-Tests-1 }
+        ports: ['3307:3306']
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 30
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: Only-For-Tests-1 }
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 5s --health-timeout 5s --health-retries 30
+      mongo:
+        image: mongo:8
+        ports: ['27017:27017']
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: Only-For-Tests-1 }
+        ports: ['1433:1433']
+        options: --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Only-For-Tests-1 -Q 'SELECT 1'" --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - name: Start Redis
+        run: docker run -d -p 127.0.0.1:6379:6379 redis:7 redis-server --requirepass "$DB_TEST_PASSWORD"
+      - name: Test
+        run: npm test
+        env:
+          DB_TEST: mysql=3306 mariadb=3307 postgres=5432 sqlserver=1433 mongodb=27017 redis=6379
+          DB_TEST_SSH: '1'

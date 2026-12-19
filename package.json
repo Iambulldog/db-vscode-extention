@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: browse, query and edit MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with SSH tunnel and an Action Output log",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "publisher": "iambulldog",
   "license": "MIT",
   "engines": {
@@ -11,7 +11,7 @@
   "categories": [
     "Other"
   ],
-  "main": "./out/extension.js",
+  "main": "./dist/extension.js",
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -173,6 +173,26 @@
       {
         "command": "dbConnect.moveToFolder",
         "title": "Move to Folder…"
+      },
+      {
+        "command": "dbConnect.stopQuery",
+        "title": "Stop Query",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "dbConnect.queryHistory",
+        "title": "Query History",
+        "icon": "$(history)"
+      },
+      {
+        "command": "dbConnect.savedQueries",
+        "title": "Saved Queries",
+        "icon": "$(bookmark)"
+      },
+      {
+        "command": "dbConnect.saveQuery",
+        "title": "Save Query…",
+        "icon": "$(save)"
       }
     ],
     "languages": [
@@ -224,6 +244,16 @@
           "command": "dbConnect.clearActionOutput",
           "when": "view == dbConnect.actionOutput",
           "group": "navigation"
+        },
+        {
+          "command": "dbConnect.queryHistory",
+          "when": "view == dbConnect.connections",
+          "group": "navigation@4"
+        },
+        {
+          "command": "dbConnect.savedQueries",
+          "when": "view == dbConnect.connections",
+          "group": "navigation@5"
         }
       ],
       "view/item/context": [
@@ -351,8 +381,28 @@
       "editor/title": [
         {
           "command": "dbConnect.runQuery",
-          "when": "editorLangId == sql || editorLangId == dbconnect-mongo",
-          "group": "navigation"
+          "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis",
+          "group": "navigation@1"
+        },
+        {
+          "command": "dbConnect.stopQuery",
+          "when": "dbConnect.running && (editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis)",
+          "group": "navigation@2"
+        },
+        {
+          "command": "dbConnect.saveQuery",
+          "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis",
+          "group": "1_dbconnect@1"
+        },
+        {
+          "command": "dbConnect.queryHistory",
+          "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis",
+          "group": "1_dbconnect@2"
+        },
+        {
+          "command": "dbConnect.savedQueries",
+          "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis",
+          "group": "1_dbconnect@3"
         }
       ],
       "commandPalette": [
@@ -435,6 +485,10 @@
         {
           "command": "dbConnect.moveToFolder",
           "when": "false"
+        },
+        {
+          "command": "dbConnect.stopQuery",
+          "when": "dbConnect.running"
         }
       ]
     },
@@ -453,6 +507,14 @@
           "type": "boolean",
           "default": true,
           "description": "Check GitHub Releases for a new version when VS Code starts"
+        },
+        "dbConnect.queryHistorySize": {
+          "type": "integer",
+          "scope": "application",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 200,
+          "description": "Queries kept in the history (0 turns it off). Queries that look like they hold a password are never kept."
         }
       }
     }
@@ -460,8 +522,10 @@
   "scripts": {
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
+    "bundle": "tsc -p ./ && node esbuild.js",
+    "test": "npm run bundle && node --test --test-force-exit test/*.test.js",
     "package": "vsce package",
-    "vscode:prepublish": "npm run compile"
+    "vscode:prepublish": "npm run bundle"
   },
   "dependencies": {
     "bson": "^7.4.0",
@@ -480,6 +544,7 @@
     "@types/pg": "^8.11.0",
     "@types/ssh2": "^1.15.6",
     "@types/vscode": "^1.85.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.6.0"
   },
   "icon": "media/icon.png",

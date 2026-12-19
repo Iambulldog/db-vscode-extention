@@ -1,4 +1,12 @@
 .vscode/**
+.github/**
+.gitignore
 src/**
+out/**
+test/**
+node_modules/**
+esbuild.js
 tsconfig.json
+package-lock.json
 **/*.map
+*.vsix

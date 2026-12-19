@@ -2,15 +2,14 @@ import * as crypto from 'crypto';
 import { once } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { Client } from 'ssh2';
 import * as vscode from 'vscode';
 import { actionLog } from './actionLog';
 import { located } from './docker';
 import { Driver } from './drivers';
 import { FileKind, IDENTITY, Job, JobInfo, PATHS, Place, appName, exportScript, importScript, kindOf, listScript, parseJobs, probeScript, shq, startScript, stopScript } from './remoteJob';
 import { check, work } from './transferView';
-import { channel, connectSsh, sh } from './tunnel';
-import { ConnectionConfig } from './types';
+import { Shell, openShell, sh } from './tunnel';
+import { ConnectionConfig, nameOf } from './types';
 
 const isMy = (cfg: ConnectionConfig) => cfg.type === 'mysql' || cfg.type === 'mariadb';
 const size = (n: number) => (n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(1)} GB`);
@@ -18,7 +17,7 @@ const size = (n: number) => (n < 1048576 ? `${Math.max(1, Math.round(n / 1024))}
 /** Why this connection cannot run work on its server, or undefined. */
 function unsupported(cfg: ConnectionConfig) {
   if (!isMy(cfg) && cfg.type !== 'postgres') return 'Running on the server is available for MySQL, MariaDB and PostgreSQL.';
-  if (!cfg.ssh?.enabled) return 'This needs SSH. Edit the connection, turn on "Use SSH tunnel" and fill in the server where the database runs.';
+  if (!cfg.ssh?.enabled && process.platform === 'win32') return 'This needs SSH here. Edit the connection, turn on "Use SSH tunnel" and fill in the server where the database runs.';
   if (/[\r\n]/.test(cfg.password ?? '')) return 'The password holds a line break, which cannot be passed to the server.';
   return undefined;
 }
@@ -26,14 +25,14 @@ function unsupported(cfg: ConnectionConfig) {
 const password = (cfg: ConnectionConfig) => `${cfg.password ?? ''}\n`;
 
 /** The folder for our files, readable only by this user. */
-async function rootOf(c: Client) {
+async function rootOf(c: Shell) {
   const home = (await sh(c, 'umask 077; mkdir -p "$HOME/.dbconnect/jobs" "$HOME/.dbconnect/files" "$HOME/.dbconnect/exports" && chmod 700 "$HOME/.dbconnect" && printf %s "$HOME"')).trim();
   if (!home.startsWith('/')) throw new Error('The home folder on the server was not found.');
   return { home, root: `${home}/.dbconnect` };
 }
 
 /** Find programs on the server, or in the container of the database, that reach the very database shown in the sidebar. */
-async function findPlace(c: Client, cfg: ConnectionConfig, driver: Driver, db: string): Promise<Place> {
+async function findPlace(c: Shell, cfg: ConnectionConfig, driver: Driver, db: string): Promise<Place> {
   const wanted = String((await driver.query(isMy(cfg) ? IDENTITY.my : IDENTITY.pg, db)).rows[0]?.i ?? '');
   const at = await located(cfg);
   const places: Place[] = [{ host: at.host, port: at.port }];
@@ -61,9 +60,9 @@ async function findPlace(c: Client, cfg: ConnectionConfig, driver: Driver, db: s
   throw new Error(`No way was found to run the work on the server. It needs ${need}, on the server or in the Docker container of the database.\n${why.join('\n')}`);
 }
 
-const freeSpace = async (c: Client, dir: string) => Number((await sh(c, `df -Pk ${shq(dir)} | awk 'NR==2 {print $4}'`)).trim()) * 1024;
+const freeSpace = async (c: Shell, dir: string) => Number((await sh(c, `df -Pk ${shq(dir)} | awk 'NR==2 {print $4}'`)).trim()) * 1024;
 
-async function start(c: Client, cfg: ConnectionConfig, root: string, id: string, script: string, info: JobInfo, target = '') {
+async function start(c: Shell, cfg: ConnectionConfig, root: string, id: string, script: string, info: JobInfo, target = '') {
   const dir = `${root}/jobs/${id}`;
   const put = (name: string, text: string) => sh(c, `umask 077; cat >${shq(`${dir}/${name}`)}`, text);
   await sh(c, `umask 077; mkdir ${shq(dir)}`);
@@ -75,12 +74,12 @@ async function start(c: Client, cfg: ConnectionConfig, root: string, id: string,
 
 const newId = () => `${new Date().toISOString().replace(/\D/g, '').slice(0, 17)}-${crypto.randomBytes(3).toString('hex')}`;
 
-async function jobsOf(c: Client, root: string, cfg: ConnectionConfig) {
+async function jobsOf(c: Shell, root: string, cfg: ConnectionConfig) {
   return parseJobs(await sh(c, listScript(root))).filter((j) => j.connectionId === cfg.id);
 }
 
 /** Send a file in order, so what is there after a broken connection is always a good beginning to continue from. */
-async function upload(c: Client, local: string, remote: string, total: number, progress: (t: string) => void, token: vscode.CancellationToken) {
+async function upload(c: Shell, local: string, remote: string, total: number, progress: (t: string) => void, token: vscode.CancellationToken) {
   const part = `${remote}.part`;
   const there = async (p: string) => Number((await sh(c, `[ -f ${shq(p)} ] && wc -c <${shq(p)} || echo 0`)).trim());
   if ((await there(remote)) === total) return;
@@ -88,12 +87,12 @@ async function upload(c: Client, local: string, remote: string, total: number, p
   if (from > total) from = 0;
   const free = await freeSpace(c, path.posix.dirname(remote));
   if (free < total - from) throw new Error(`The server has only ${size(free)} free, and the file still needs ${size(total - from)}.`);
-  const ch = await channel(c, `umask 077; cat ${from ? '>>' : '>'}${shq(part)}`);
+  const p = await c.start(`umask 077; cat ${from ? '>>' : '>'}${shq(part)}`);
   let lost = '';
-  ch.stderr.on('data', (d: Buffer) => (lost += d));
-  ch.resume();
+  p.stderr.on('data', (d: Buffer) => (lost += d));
+  p.stdout.resume();
   let closed = false;
-  const end = new Promise<void>((r) => ch.on('close', () => { closed = true; r(); }));
+  const end = p.closed.then(() => { closed = true; });
   let sent = from;
   const t0 = Date.now();
   let shown = 0;
@@ -102,7 +101,7 @@ async function upload(c: Client, local: string, remote: string, total: number, p
       for await (const b of fs.createReadStream(local, { start: from, highWaterMark: 256 * 1024 })) {
         check(token);
         if (closed) break;
-        if (!ch.write(b)) await Promise.race([once(ch, 'drain'), end]);
+        if (!p.stdin.write(b)) await Promise.race([once(p.stdin, 'drain'), end]);
         sent += (b as Buffer).length;
         if (Date.now() - shown > 500) {
           shown = Date.now();
@@ -112,7 +111,7 @@ async function upload(c: Client, local: string, remote: string, total: number, p
       }
     }
   } finally {
-    ch.end();
+    p.stdin.end();
     await Promise.race([end, new Promise((r) => setTimeout(r, 10_000))]);
   }
   if ((await there(part)) !== total) throw new Error(`The file did not arrive completely. ${lost.trim()}`);
@@ -155,19 +154,20 @@ const reading = <T>(title: string, job: () => Promise<T>) => vscode.window.withP
 
 export async function importOnServer(cfg: ConnectionConfig, getDriver: () => Promise<Driver>, db: string) {
   if (!ready(cfg)) return;
-  let c: Client | undefined;
+  let c: Shell | undefined;
   try {
     const driver = await getDriver();
-    const ssh = (c = await connectSsh(cfg));
+    const ssh = (c = await openShell(cfg));
     const { home, root } = await rootOf(ssh);
     const exportsThere = (await sh(ssh, `ls -t ${shq(root)}/exports 2>/dev/null || true`)).split('\n').filter((f) => f && !f.endsWith('.part'));
-    type Source = vscode.QuickPickItem & { from: 'here' | 'path' | 'export' };
+    type Source = vscode.QuickPickItem & { from: 'here' | 'browse' | 'path' | 'export' };
     const items: Source[] = [
-      { label: 'A file on this computer', description: 'it is sent to the server first', from: 'here' },
-      { label: 'A file that is already on the server…', description: 'type its path', from: 'path' },
+      ...(ssh.local
+        ? [{ label: 'A file on this machine…', from: 'browse' as const }]
+        : [{ label: 'A file on this computer', description: 'it is sent to the server first', from: 'here' as const }, { label: 'A file that is already on the server…', description: 'type its path', from: 'path' as const }]),
       ...exportsThere.map((f): Source => ({ label: f, description: 'exported on this server', from: 'export' })),
     ];
-    const source = await vscode.window.showQuickPick(items, { placeHolder: `Import into "${db}" on the server ${cfg.ssh!.host}` });
+    const source = await vscode.window.showQuickPick(items, { placeHolder: `Import into "${db}" on ${ssh.place}` });
     if (!source) return;
     let local: string | undefined;
     let stat: fs.Stats | undefined;
@@ -186,7 +186,12 @@ export async function importOnServer(cfg: ConnectionConfig, getDriver: () => Pro
       remote = `${root}/files/${mark}-${path.basename(local).replace(/[^\w.-]+/g, '_').slice(-80)}`;
     } else {
       if (source.from === 'export') remote = `${root}/exports/${source.label}`;
-      else {
+      else if (source.from === 'browse') {
+        // a folder can be chosen for pg_dump -Fd
+        const chosen = (await vscode.window.showOpenDialog({ canSelectMany: false, canSelectFiles: true, canSelectFolders: cfg.type === 'postgres', openLabel: 'Choose', title: `Import into ${db}` }))?.[0]?.fsPath;
+        if (!chosen) return;
+        remote = chosen;
+      } else {
         const typed = (await vscode.window.showInputBox({ prompt: 'Path on the server', placeHolder: '/backup/mydb.sql.gz', ignoreFocusOut: true }))?.trim();
         if (!typed) return;
         remote = typed.startsWith('~/') ? home + typed.slice(1) : typed;
@@ -194,7 +199,7 @@ export async function importOnServer(cfg: ConnectionConfig, getDriver: () => Pro
       }
       const r = shq(remote);
       const [what, n, hex] = (await sh(ssh, `if [ -d ${r} ]; then [ -f ${r}/toc.dat ] && echo dir || echo folder; du -sk ${r} | awk '{print $1*1024}'; elif [ -r ${r} ]; then echo file; wc -c <${r}; od -An -tx1 -N8 ${r}; else echo none; fi`)).split('\n');
-      if (what === 'none') throw new Error(`"${remote}" is not on the server, or your SSH user may not read it.`);
+      if (what === 'none') throw new Error(`"${remote}" is not on the server, or your user may not read it.`);
       if (what === 'folder') throw new Error('Choose a file. Of folders, only those made by "pg_dump -Fd" can be imported.');
       bytes = Number(n);
       if (!bytes) throw new Error('The file is empty.');
@@ -210,16 +215,16 @@ export async function importOnServer(cfg: ConnectionConfig, getDriver: () => Pro
     const name = path.posix.basename(local ? path.basename(local) : remote);
     const where = place.container ? `container ${place.container}` : 'server';
     const detail = [
-      `File: ${name} (${size(bytes)})${local ? ', sent to the server first. Keep VS Code open until it has arrived.' : ', already on the server'}`,
-      `Runs on: ${cfg.ssh!.host}${place.container ? `, in the Docker container "${place.container}"` : ''}. After it has started you can close VS Code.`,
+      `File: ${name} (${size(bytes)})${local ? ', sent to the server first. Keep VS Code open until it has arrived.' : ssh.local ? '' : ', already on the server'}`,
+      `Runs on: ${ssh.place}${place.container ? `, in the Docker container "${place.container}"` : ''}. After it has started you can close VS Code.`,
       tables ? `WARNING: "${db}" already has ${tables} table(s). A dump often deletes tables with the same name and creates them again.` : '',
       kind === 'pgrestore' || isMy(cfg) ? 'If it fails or is stopped, what was imported before stays.' : 'If it fails or is stopped, nothing is saved, unless the file has its own COMMIT.',
       kind === 'pgrestore' ? 'Owners and permissions in the file are left out.' : '',
       'Only import files that you trust: a script can do everything your database user may do' + (isMy(cfg) ? '.' : ', and psql scripts can also run commands on the server.'),
     ].filter(Boolean).join('\n\n');
-    if ((await vscode.window.showWarningMessage(`Import into "${db}" (${cfg.name}) on the server?`, { modal: true, detail }, 'Import')) !== 'Import') return;
+    if ((await vscode.window.showWarningMessage(`Import into "${db}" (${nameOf(cfg)}) on the server?`, { modal: true, detail }, 'Import')) !== 'Import') return;
     if (local) {
-      const ok = await work(`Send ${name} to ${cfg.ssh!.host}`, async (progress, token) => {
+      const ok = await work(`Send ${name} to ${ssh.place}`, async (progress, token) => {
         await upload(ssh, local!, remote, bytes, progress, token).catch((e) => {
           throw new Error(`${(e as Error).message} Nothing was imported. Choose the same file again to continue where it stopped.`);
         });
@@ -234,7 +239,7 @@ export async function importOnServer(cfg: ConnectionConfig, getDriver: () => Pro
     }
     const id = newId();
     await start(ssh, cfg, root, id, importScript(cfg, db, place, id, remote, kind), { connectionId: cfg.id, action: 'import', db, file: name, size: bytes, where, uploaded: !!local }, local ? remote : '');
-    actionLog.log(`Import ${name} into ${db} on ${cfg.ssh!.host}`, 'Started on the server', 0);
+    actionLog.log(`Import ${name} into ${db} on ${ssh.place}`, 'Started on the server', 0);
     openServerJobs(cfg, getDriver);
   } catch (e) {
     fail(e);
@@ -245,10 +250,10 @@ export async function importOnServer(cfg: ConnectionConfig, getDriver: () => Pro
 
 export async function exportOnServer(cfg: ConnectionConfig, getDriver: () => Promise<Driver>, db: string) {
   if (!ready(cfg)) return;
-  let c: Client | undefined;
+  let c: Shell | undefined;
   try {
     const driver = await getDriver();
-    const ssh = (c = await connectSsh(cfg));
+    const ssh = (c = await openShell(cfg));
     const { root } = await rootOf(ssh);
     const { place, free, used } = await reading('Checking the server', async () => ({
       place: await findPlace(ssh, cfg, driver, db),
@@ -259,14 +264,14 @@ export async function exportOnServer(cfg: ConnectionConfig, getDriver: () => Pro
     const name = `${db.replace(/[^\w.-]+/g, '_')}-${id}.${isMy(cfg) ? 'sql.gz' : 'dump'}`;
     const detail = [
       `File: ${root}/exports/${name}`,
-      `Runs on: ${cfg.ssh!.host}${place.container ? `, in the Docker container "${place.container}"` : ''}. After it has started you can close VS Code.`,
+      `Runs on: ${ssh.place}${place.container ? `, in the Docker container "${place.container}"` : ''}. After it has started you can close VS Code.`,
       `The database has ${size(used)}; the server has ${size(free)} free. The file is compressed, so it is normally smaller than the database.`,
       free < used ? 'WARNING: the free space is less than the size of the database.' : '',
     ].filter(Boolean).join('\n\n');
-    if ((await vscode.window.showInformationMessage(`Export "${db}" (${cfg.name}) on the server?`, { modal: true, detail }, 'Export')) !== 'Export') return;
+    if ((await vscode.window.showInformationMessage(`Export "${db}" (${nameOf(cfg)}) on the server?`, { modal: true, detail }, 'Export')) !== 'Export') return;
     const out = `${root}/exports/${name}`;
     await start(ssh, cfg, root, id, exportScript(cfg, db, place, id, out), { connectionId: cfg.id, action: 'export', db, file: name, where: place.container ? `container ${place.container}` : 'server' }, out);
-    actionLog.log(`Export ${db} on ${cfg.ssh!.host}`, 'Started on the server', 0);
+    actionLog.log(`Export ${db} on ${ssh.place}`, 'Started on the server', 0);
     openServerJobs(cfg, getDriver);
   } catch (e) {
     fail(e);
@@ -275,7 +280,7 @@ export async function exportOnServer(cfg: ConnectionConfig, getDriver: () => Pro
   }
 }
 
-async function download(c: Client, root: string, j: Job) {
+async function download(c: Shell, root: string, j: Job) {
   const target = (await vscode.window.showSaveDialog({ title: 'Save the export', defaultUri: vscode.Uri.file(path.join(process.env.HOME ?? '', j.file)) }))?.fsPath;
   if (!target || j.outSize === undefined) return;
   const total = j.outSize;
@@ -284,14 +289,14 @@ async function download(c: Client, root: string, j: Job) {
     const part = `${target}.${j.id}.part`;
     let got = await fs.promises.stat(part).then((s) => s.size, () => 0);
     if (got > total) got = 0;
-    const ch = await channel(c, `tail -c +${got + 1} ${shq(`${root}/exports/${j.file}`)}`);
-    ch.stderr.resume();
+    const p = await c.start(`tail -c +${got + 1} ${shq(`${root}/exports/${j.file}`)}`);
+    p.stderr.resume();
     const out = fs.createWriteStream(part, { flags: got ? 'a' : 'w' });
     let failed: Error | undefined;
     out.on('error', (e) => (failed = e));
     let shown = 0;
     try {
-      for await (const b of ch as AsyncIterable<Buffer>) {
+      for await (const b of p.stdout as AsyncIterable<Buffer>) {
         check(token);
         if (failed) throw failed;
         if (!out.write(b)) await Promise.race([once(out, 'drain'), once(out, 'close')]);
@@ -302,7 +307,7 @@ async function download(c: Client, root: string, j: Job) {
         }
       }
     } finally {
-      ch.close();
+      p.kill();
       out.end();
       if (!out.closed) await once(out, 'close');
     }
@@ -324,16 +329,16 @@ export function openServerJobs(cfg: ConnectionConfig, getDriver: () => Promise<D
     open.refresh();
     return;
   }
-  const panel = vscode.window.createWebviewPanel('dbConnect.serverJobs', `Server Jobs: ${cfg.name}`, vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true });
-  let client: Promise<Client> | undefined;
+  const panel = vscode.window.createWebviewPanel('dbConnect.serverJobs', `Server Jobs: ${nameOf(cfg)}`, vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true });
+  let client: Promise<Shell> | undefined;
   let root = '';
   let jobs: Job[] = [];
   let busy = false;
   let again = false;
   let closed = false;
   let timer: NodeJS.Timeout | undefined;
-  const connect = () => (client ??= connectSsh(cfg).then(async (c) => {
-    c.on('close', () => (client = undefined));
+  const connect = () => (client ??= openShell(cfg).then(async (c) => {
+    c.onClose(() => (client = undefined));
     root = (await rootOf(c)).root;
     return c;
   }).catch((e) => { client = undefined; throw e; }));
@@ -446,7 +451,7 @@ function html(nonce: string, cfg: ConnectionConfig) {
   button { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: 0; border-radius: 2px; padding: 4px 11px; cursor: pointer; }
   #error { color: var(--vscode-errorForeground); margin-bottom: 12px; white-space: pre-wrap; }
 </style></head><body>
-<h1>Work on ${esc(cfg.ssh!.host)}</h1>
+<h1>Work on ${esc(cfg.ssh?.enabled ? cfg.ssh.host : 'this machine')}</h1>
 <p class="hint">It goes on when you close this page or VS Code. <button id="refresh">Refresh</button></p>
 <div id="error" role="alert"></div><div id="jobs">Loading…</div>
 <script nonce="${nonce}">

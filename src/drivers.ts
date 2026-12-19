@@ -10,6 +10,7 @@ import * as net from 'net';
 import { SqlExpr } from './cellTools';
 import { MysqlTransfer, PgTransfer, Transfer } from './transfer';
 import { BatchError, EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
+import { readOnlyDriver } from './guard';
 import { displayName, splitName } from './names';
 import { tableName } from './pgTree';
 import { RedisSession } from './redisKeys';
@@ -21,6 +22,16 @@ export { BatchError, EditInfo, RowUpdate };
 export const verifyCert = (c: ConnectionConfig) => c.sslAllowSelfSigned === false;
 const isLoopback = (h: string) => ['127.0.0.1', 'localhost', '::1'].includes(h);
 
+/** One press of Run. */
+export interface Run {
+  stopped: boolean;
+}
+export interface QueryOptions {
+  /** the statement only reads a table for the table view, so do not wait long for locks */
+  preview?: boolean;
+  run?: Run;
+}
+
 export interface Driver {
   connect(): Promise<void>;
   /** keepLost: the line failed and the driver is being replaced, so open work must still be reported to the user */
@@ -29,8 +40,9 @@ export interface Driver {
   databases(): Promise<string[]>;
   tables(database: string): Promise<string[]>;
   columns(database: string, table: string): Promise<ColumnInfo[]>;
-  /** opts.preview: the statement only reads a table for the table view, so do not wait long for locks. */
-  query(sql: string, database?: string, opts?: { preview?: boolean }): Promise<QueryResult>;
+  query(sql: string, database?: string, opts?: QueryOptions): Promise<QueryResult>;
+  /** stop the statement of this run, also when it still waits for its turn */
+  cancel?(run?: Run): Promise<void>;
   /** one identifier (column, schema, database) */
   quoteIdent(name: string): string;
   /** a table as listed by tables(), with its schema, safe to put in a statement */
@@ -152,7 +164,9 @@ class MysqlDriver implements Driver {
     // always choose the database again: the user's own USE in an earlier statement must not decide this one
     if (db) await this.c.query(`USE ${this.quoteIdent(db)}`);
     const start = Date.now();
-    const [result, fields] = await this.c.query(sql);
+    const ro = this.cfg.readOnly && !/^\s*USE\b/i.test(sql);
+    if (ro) await this.c.query('START TRANSACTION READ ONLY');
+    const [result, fields] = await this.c.query(sql).finally(() => (ro ? this.c.query('ROLLBACK').catch(() => undefined) : undefined));
     const durationMs = Date.now() - start;
     // a USE can be hidden in a version comment: ask the server where it ended up
     const used = /\buse\b/i.test(sql) ? (await this.c.query<mysql.RowDataPacket[]>('SELECT DATABASE() AS d').catch(() => undefined))?.[0][0]?.d ?? undefined : undefined;
@@ -173,6 +187,15 @@ class MysqlDriver implements Driver {
       sql,
       database: used,
     };
+  }
+  async cancel() {
+    const id = Number((this.c as unknown as { threadId: number }).threadId);
+    const k = await this.create();
+    try {
+      await k.query(`KILL QUERY ${id}`);
+    } finally {
+      await withDeadline(3000, k.end()).catch(() => k.destroy());
+    }
   }
   quoteTable(t: string, db?: string) {
     return (db ? this.quoteIdent(db) + '.' : '') + this.quoteIdent(t);
@@ -266,6 +289,8 @@ class PostgresDriver implements Driver {
   private readonly lost: Set<string>;
   /** last transaction state of each open connection */
   private readonly status = new WeakMap<PgClient, string>();
+  /** the connection whose statement is running */
+  private active?: { c: PgClient; name?: string };
   readonly atomicBatch = true;
   constructor(private readonly cfg: ConnectionConfig) {
     this.lost = lostWork.get(cfg.id) ?? new Set();
@@ -375,7 +400,23 @@ class PostgresDriver implements Driver {
     // the database is named every time, so the answer never depends on an earlier call
     const c = await this.use(database || this.cfg.database || 'postgres', true);
     const start = Date.now();
-    const r = await c.query(sql);
+    this.active = { c, name: database };
+    let r;
+    try {
+      if (this.cfg.readOnly) {
+        await c.query('BEGIN READ ONLY');
+        try {
+          // the extended protocol takes exactly one statement, so nothing can end the transaction from inside
+          r = await c.query({ text: sql, queryMode: 'extended' } as never) as unknown as Awaited<ReturnType<PgClient['query']>>;
+          await c.query('COMMIT');
+        } catch (e) {
+          await c.query('ROLLBACK').catch(() => undefined);
+          throw e;
+        }
+      } else r = await c.query(sql);
+    } finally {
+      this.active = undefined;
+    }
     const last = Array.isArray(r) ? r[r.length - 1] : r;
     return {
       columns: (last.fields ?? []).map((f: { name: string }) => f.name),
@@ -384,6 +425,16 @@ class PostgresDriver implements Driver {
       durationMs: Date.now() - start,
       sql,
     };
+  }
+  async cancel() {
+    const a = this.active;
+    if (!a) return;
+    const k = await this.make(a.name);
+    try {
+      await k.query('SELECT pg_cancel_backend($1)', [(a.c as unknown as { processID: number }).processID]);
+    } finally {
+      await k.end().catch(() => undefined);
+    }
   }
   /** [schema, table]; a table listed without a schema lives in public */
   private parts(t: string): [string, string] {
@@ -460,6 +511,7 @@ class PostgresDriver implements Driver {
 
 class MongoDriver implements Driver {
   private client?: MongoClient;
+  private stop?: AbortController;
   readonly atomicBatch = false;
   constructor(private readonly cfg: ConnectionConfig) {}
 
@@ -547,6 +599,7 @@ class MongoDriver implements Driver {
     const start = Date.now();
     const db = this.c.db(database || this.cfg.database || 'test');
     const stmt = parseMongoStatement(text);
+    const { signal } = (this.stop = new AbortController());
     const done = (rows: Record<string, unknown>[], affectedRows?: number): QueryResult => {
       const cols: string[] = [];
       for (const r of rows.slice(0, 200)) for (const k of Object.keys(r)) if (!cols.includes(k)) cols.push(k);
@@ -558,14 +611,14 @@ class MongoDriver implements Driver {
         : v && typeof v === 'object' ? [v as Record<string, unknown>] : [{ value: v }];
 
     if (stmt.collection === null) {
-      return done(asRows(await db.command(stmt.args[0] as Record<string, unknown>)));
+      return done(asRows(await db.command(stmt.args[0] as Record<string, unknown>, { signal })));
     }
     const col = db.collection(stmt.collection);
     const [a, b] = stmt.args as Record<string, unknown>[];
     switch (stmt.method) {
       case 'find':
       case 'findOne': {
-        let cur = col.find(a ?? {}, b ? { projection: b } : undefined);
+        let cur = col.find(a ?? {}, { ...(b ? { projection: b } : {}), signal });
         let lim = stmt.method === 'findOne' ? 1 : 0;
         for (const ch of stmt.chain) {
           const arg = ch.args[0];
@@ -579,10 +632,10 @@ class MongoDriver implements Driver {
         return done(await cur.toArray());
       }
       case 'aggregate':
-        return done(await col.aggregate(stmt.args[0] as Record<string, unknown>[]).toArray());
+        return done(await col.aggregate(stmt.args[0] as Record<string, unknown>[], { signal }).toArray());
       case 'countDocuments':
       case 'count':
-        return done([{ count: await col.countDocuments(a ?? {}) }]);
+        return done([{ count: await col.countDocuments(a ?? {}, { signal }) }]);
       case 'distinct':
         return done(asRows(await col.distinct(String(stmt.args[0]), (stmt.args[1] as Record<string, unknown>) ?? {})));
       case 'insertOne': {
@@ -610,6 +663,9 @@ class MongoDriver implements Driver {
       default:
         throw new Error(`Unsupported method: ${stmt.method}`);
     }
+  }
+  async cancel() {
+    this.stop?.abort(new Error('Stopped by you.'));
   }
   quoteTable(t: string) {
     return t;
@@ -694,7 +750,8 @@ class TunneledDriver implements Driver {
   databases() { return this.d.databases(); }
   tables(db: string) { return this.d.tables(db); }
   columns(db: string, t: string) { return this.d.columns(db, t); }
-  query(sql: string, db?: string, opts?: { preview?: boolean }) { return this.d.query(sql, db, opts); }
+  query(sql: string, db?: string, opts?: QueryOptions) { return this.d.query(sql, db, opts); }
+  async cancel() { await this.d.cancel?.(); }
   quoteIdent(n: string) { return this.plain.quoteIdent(n); }
   quoteTable(t: string, db?: string) { return this.plain.quoteTable(t, db); }
   displayName(t: string) { return this.plain.displayName(t); }
@@ -745,14 +802,31 @@ function createPlainDriver(cfg: ConnectionConfig): Driver {
 /** One connection holds one current database, so calls must not overlap. */
 function serialize(d: Driver): Driver {
   let tail: Promise<unknown> = Promise.resolve();
+  let now: Run | undefined;
   const queued = new Set(['version', 'databases', 'tables', 'columns', 'query', 'editInfo', 'updateRow', 'updateRows', 'deleteRows']);
   return new Proxy(d, {
     get(target, prop) {
       const v = Reflect.get(target, prop, target);
       if (typeof v !== 'function') return v;
+      if (prop === 'cancel') {
+        return async (run?: Run) => {
+          if (run) run.stopped = true;
+          // another statement may be running here; only the one that was meant is stopped
+          if (run && now === run) await v.call(target);
+        };
+      }
       if (!queued.has(String(prop))) return v.bind(target);
       return (...args: unknown[]) => {
-        const run = tail.then(() => v.apply(target, args));
+        const mine = prop === 'query' ? (args[2] as QueryOptions | undefined)?.run : undefined;
+        const run = tail.then(async () => {
+          if (mine?.stopped) throw new Error('Stopped by you.');
+          now = mine;
+          try {
+            return await v.apply(target, args);
+          } finally {
+            now = undefined;
+          }
+        });
         tail = run.catch(() => undefined);
         return run;
       };
@@ -763,7 +837,8 @@ function serialize(d: Driver): Driver {
 export function createDriver(cfg: ConnectionConfig): Driver {
   const bad = hostProblem(cfg.host) || (cfg.ssh?.enabled ? hostProblem(cfg.ssh.host) : undefined);
   if (bad) throw new Error(bad);
-  return serialize(cfg.ssh?.enabled ? new TunneledDriver(cfg) : createPlainDriver(cfg));
+  const d = serialize(cfg.ssh?.enabled ? new TunneledDriver(cfg) : createPlainDriver(cfg));
+  return cfg.readOnly ? readOnlyDriver(d, cfg) : d;
 }
 
 /** Add a plain hint to a certificate error, so the user knows which setting to change. */
@@ -781,8 +856,11 @@ export function tlsHint(cfg: ConnectionConfig, e: unknown): Error {
 /** Keeps one open driver per connection id. */
 export class DriverPool {
   private drivers = new Map<string, Promise<Driver>>();
+  private readOnly = new Map<string, boolean>();
 
   async get(cfg: ConnectionConfig): Promise<Driver> {
+    // read-only can be turned on in another window: a driver that may write must not stay in use
+    if (this.drivers.has(cfg.id) && this.readOnly.get(cfg.id) !== !!cfg.readOnly) await this.close(cfg.id, true);
     const old = this.drivers.get(cfg.id);
     // a connection the server closed must be replaced, not reused
     // 25P02: the connection is fine, the user's transaction has failed and waits for ROLLBACK. Replacing it would run the next statement outside the transaction
@@ -800,6 +878,7 @@ export class DriverPool {
       })();
       p.catch(() => this.drivers.delete(cfg.id));
       this.drivers.set(cfg.id, p);
+      this.readOnly.set(cfg.id, !!cfg.readOnly);
     }
     return p;
   }

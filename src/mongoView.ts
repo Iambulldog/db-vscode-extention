@@ -6,7 +6,7 @@ import { actionLog } from './actionLog';
 import { TYPED, analyze, docText, parseDocuments, parseObject, parsePipeline, parseUpdate, saveDocument, toNode } from './mongoDocs';
 import { SUGGEST_CSS, suggestScript } from './resultView';
 import { Host, openPanel, page } from './structureView';
-import { ConnectionConfig } from './types';
+import { ConnectionConfig, nameOf } from './types';
 
 const TABS = ['Documents', 'Aggregation', 'Schema', 'Indexes', 'Validation'];
 const pages = new Map<string, (tab: string) => void>();
@@ -19,7 +19,7 @@ export function openMongoBrowser(host: Host, cfg: ConnectionConfig, db: string, 
   const panel = openPanel('mongo', { connectionId: cfg.id, database: db, table: name }, name, 'table');
   if (!panel) return void pages.get(id)?.(tab);
   const view = panel.webview;
-  const where = `${cfg.name} / ${db}.${name}`;
+  const where = `${nameOf(cfg)} / ${db}.${name}`;
   pages.set(id, (t) => void view.postMessage({ type: 'tab', tab: t }));
   panel.onDidDispose(() => pages.delete(id));
 
@@ -263,6 +263,9 @@ export function openMongoBrowser(host: Host, cfg: ConnectionConfig, db: string, 
     if (!op) return;
     const t0 = Date.now();
     try {
+      // the others that write ask by themselves
+      const what = ({ save: 'Save this document', insert: 'Add the document(s)', createIndex: 'Create this index' } as Record<string, string>)[m.op!];
+      if (what && host.production(cfg.id) && !(await confirm(`${what} on PRODUCTION?`, where, 'Continue'))) throw new Error('Nothing was changed.');
       const value = await op(m.args ?? {}, (action, result) => actionLog.log(action, result, Date.now() - t0));
       void view.postMessage({ type: 'reply', id: m.id, value });
     } catch (e) {
@@ -271,7 +274,7 @@ export function openMongoBrowser(host: Host, cfg: ConnectionConfig, db: string, 
       void view.postMessage({ type: 'reply', id: m.id, error: text });
     }
   });
-  view.html = page('MongoDB documents', HTML, suggestScript() + JS, { name, db, conn: cfg.name, tabs: TABS, tab: TABS.includes(tab) ? tab : 'Documents', limits: LIMITS });
+  view.html = page('MongoDB documents', HTML, suggestScript() + JS, { name, db, conn: nameOf(cfg), tabs: TABS, tab: TABS.includes(tab) ? tab : 'Documents', limits: LIMITS }, cfg.production);
 }
 
 const HTML = `

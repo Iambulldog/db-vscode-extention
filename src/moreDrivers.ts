@@ -1,7 +1,7 @@
 import * as sql from 'mssql';
 import oracledb = require('oracledb');
 import { RESP_TYPES, createClient } from 'redis';
-import type { Driver } from './drivers';
+import type { Driver, QueryOptions } from './drivers';
 import { EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
 import { displayName, joinName, splitName } from './names';
 import { RedisSession } from './redisKeys';
@@ -95,7 +95,11 @@ export class MssqlDriver implements Driver {
       key: x.k ?? undefined,
     }));
   }
-  async query(text: string, database?: string, opts?: { preview?: boolean }): Promise<QueryResult> {
+  private running?: sql.Request;
+  async cancel() {
+    this.running?.cancel();
+  }
+  async query(text: string, database?: string, opts?: QueryOptions): Promise<QueryResult> {
     const start = Date.now();
     const db = database ?? this.cfg.database;
     // always choose the database again: a USE typed earlier, or a connection that was dropped and reopened, must not decide this one
@@ -107,10 +111,11 @@ export class MssqlDriver implements Driver {
     let now: string | undefined;
     try {
       if (opts?.preview) await this.p.request().batch('SET LOCK_TIMEOUT 10000');
-      r = await this.p.request().batch(text);
+      r = await (this.running = this.p.request()).batch(text);
       // a USE can sit anywhere in a batch: ask the server where it ended up
       if (!opts?.preview && /\buse\b/i.test(text)) now = (await this.p.request().batch('SELECT DB_NAME() AS d').catch(() => undefined))?.recordset?.[0]?.d;
     } finally {
+      this.running = undefined;
       if (opts?.preview) await this.p.request().batch(`SET LOCK_TIMEOUT ${before}`).catch(() => undefined);
     }
     const rs = r.recordset;
@@ -270,6 +275,9 @@ export class OracleDriver implements Driver {
       key: x.K ?? undefined,
     }));
   }
+  async cancel() {
+    await this.c.break();
+  }
   async query(text: string, schema?: string): Promise<QueryResult> {
     // the service name is usually not a schema (an older connection used the Database field as a prefill), unless a user of that name really exists
     let owner = this.me;
@@ -282,7 +290,8 @@ export class OracleDriver implements Driver {
     }
     await this.c.execute(`ALTER SESSION SET CURRENT_SCHEMA = ${dq(owner)}`);
     const start = Date.now();
-    const r = await this.c.execute((/^\s*(begin|declare|create\s+(or\s+replace\s+)?(\w+\s+)?(function|procedure|package|trigger|type))\b/i.test(text) ? text : text.replace(/;\s*$/, '')), [], { autoCommit: true, maxRows: 1000 });
+    if (this.cfg.readOnly) await this.c.execute('SET TRANSACTION READ ONLY');
+    const r = await this.c.execute((/^\s*(begin|declare|create\s+(or\s+replace\s+)?(\w+\s+)?(function|procedure|package|trigger|type))\b/i.test(text) ? text : text.replace(/;\s*$/, '')), [], { autoCommit: !this.cfg.readOnly, maxRows: 1000 }).finally(() => (this.cfg.readOnly ? this.c.rollback().catch(() => undefined) : undefined));
     const durationMs = Date.now() - start;
     if (r.metaData?.length) {
       return {
@@ -425,7 +434,7 @@ const show = (v: unknown): unknown =>
 
 export class RedisDriver implements Driver {
   readonly atomicBatch = false;
-  private client?: { sendCommand(a: string[]): Promise<unknown>; quit(): Promise<unknown> };
+  private client?: { sendCommand(a: string[]): Promise<unknown>; quit(): Promise<unknown>; destroy(): void };
   constructor(private readonly cfg: ConnectionConfig) {}
 
   async connect() {
@@ -546,6 +555,10 @@ export class RedisDriver implements Driver {
       default:
         return [{ type, result: '(unsupported type)' }];
     }
+  }
+  /** Redis cannot stop one command, so the connection is closed; the next action opens a new one */
+  async cancel() {
+    this.client?.destroy();
   }
   async query(text: string, database?: string): Promise<QueryResult> {
     const start = Date.now();
