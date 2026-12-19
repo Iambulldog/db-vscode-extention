@@ -73,7 +73,8 @@ Right-click a connection and choose **Sessions and Running Queries** (MySQL, Mar
 Right-click a connection, a database or a table and choose **History of Changes** to see what was added, edited and deleted, with the values before and after.
 
 - Choose the **Database**, the **Table** (or all tables) and the **Time** at the top. The list changes at once.
-- To find something, type it under **Value** and press **Enter**, for example an id or a name. The whole time you chose is searched, not only what is on the screen, and what was found is marked. **Change** shows only added, edited or deleted rows, **Look in** searches one column, and **Whole value** finds `5` but not `15`. **Clear filters** shows everything again.
+- To find something, type it under **Value** and press **Enter**, for example an id or a name. The whole time you chose is searched, not only what is on the screen, and what was found is marked. **Change** shows only added, edited or deleted rows, and **Whole value** finds `5` but not `15`. **Clear filters** shows everything again.
+- To follow one column, choose it under **Column**. You then see only the edits that gave it another value. Type a **Value** too to find edits from or to that value. Untick **Only when it changed** to find every change of rows that hold the value in that column, for example all changes of `id` 5.
 
 **MySQL and MariaDB** read it from the binary log of the server. Nothing is installed.
 

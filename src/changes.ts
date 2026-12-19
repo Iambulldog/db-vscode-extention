@@ -36,6 +36,8 @@ export interface HistoryQuery {
   find?: string;
   /** only in this column */
   column?: string;
+  /** only edits that gave `column` another value */
+  changed?: boolean;
   /** the whole value, not a part of it */
   exact?: boolean;
   /** where the last answer ended */
@@ -52,6 +54,12 @@ export interface HistoryPage {
 /** Does a change fit the kind and the text that are looked for? */
 export function wanted(q: HistoryQuery, c: Pick<Change, 'op' | 'columns' | 'before' | 'after' | 'sql' | 'by' | 'unsure'>): boolean {
   if (q.op && (q.op === 'other' ? c.op !== 'statement' && c.op !== 'truncate' : c.op !== q.op)) return false;
+  if (q.changed && q.column) {
+    if (c.op !== 'update') return false;
+    // where the names of the columns are not known it cannot be told, so it is shown
+    const i = c.columns.indexOf(q.column);
+    if (!c.unsure && (i < 0 || c.before?.[i] === c.after?.[i])) return false;
+  }
   if (!q.find) return true;
   const f = q.find.toLowerCase();
   const hit = (v: string | null | undefined) => typeof v === 'string' && (q.exact ? v.toLowerCase() === f : v.toLowerCase().includes(f));

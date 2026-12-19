@@ -86,6 +86,11 @@ for (const type of ['mysql', 'mariadb']) {
       assert.deepEqual(await find({ op: 'delete' }), ['delete']);
       assert.deepEqual(await find({ op: 'other', find: 'add column' }), ['statement']);
       assert.deepEqual((await look({ table: 'a', find: '5', column: 'x', exact: true })).changes.map((c) => c.after[0]), ['4']);
+      await run(['CREATE TABLE ch (id INT PRIMARY KEY, number INT, status VARCHAR(9))', "INSERT INTO ch VALUES (1, 5, 'a'), (2, NULL, 'a')", "UPDATE ch SET status = 'b'", "UPDATE ch SET number = 6, status = 'c' WHERE id = 1", 'UPDATE ch SET number = 7 WHERE id = 2']);
+      const ch = async (more) => (await look({ table: 'ch', ...more })).changes.map((c) => c.op[0] + c.after?.[0]);
+      assert.deepEqual(await ch({ column: 'number', changed: true }), ['u1', 'u2']);
+      assert.deepEqual(await ch({ column: 'number', changed: true, find: '5', exact: true }), ['u1']);
+      assert.deepEqual(await ch({ column: 'number', find: '5', exact: true }), ['i1', 'u1', 'u1']);
       for (let next, seen = []; ;) {
         const p = await look({ table: 'a', op: 'insert', limit: 1, next });
         seen.push(...p.changes.map((c) => c.after[0]));
@@ -273,6 +278,10 @@ test('postgres: recorded by a trigger', { skip: !ports.postgres && 'not in DB_TE
     assert.deepEqual(got.map((c) => c.after[0]), Array.from({ length: 15 }, (_, i) => String(i + 1)));
     assert.equal((await P.readPgHistory(d, { ...all, to: Date.now() - 3600_000 })).changes.length, 0);
     assert.equal((await P.readPgHistory(d, all)).changes.length, 20);
+    await q("UPDATE pp SET v = 'w' WHERE id < 4; UPDATE pp SET id = 9 WHERE id = 5");
+    const ch = async (more) => (await P.readPgHistory(d, { ...all, ...more }, '"public"."pp"')).changes.map((c) => c.after[0]);
+    assert.deepEqual([await ch({ column: 'v', changed: true }), await ch({ column: 'id', changed: true }), await ch({ column: 'v', changed: true, find: 'x' }), await ch({ column: "o'x", changed: true })], [['1', '2', '3'], ['9'], [], []]);
+    await q("DELETE FROM dbconnect_history.change WHERE tbl = 'p1' AND op = 'update'");
     const n = async (more) => (await P.readPgHistory(d, { ...all, ...more })).changes.length;
     assert.deepEqual([await n({ op: 'insert' }), await n({ op: 'other' }), await n({ find: '1', column: 'id', op: 'insert' }), await n({ find: '1', column: 'id', exact: true }), await n({ find: 'DBC_WRI' }), await n({ find: "it's%" })], [16, 1, 8, 1, 4, 0]);
   });
@@ -287,7 +296,7 @@ test('postgres: recorded by a trigger', { skip: !ports.postgres && 'not in DB_TE
     p.send({ type: 'ready' });
     const l = await next('lists');
     assert(l.databases.includes(db) && l.database === db && l.table === 'web');
-    assert.deepEqual(l.columns, ['id', 'api_token']);
+    assert.deepEqual(l.columns, [{ name: 'id', key: true }, { name: 'api_token', key: false }]);
     assert.deepEqual(l.tables.filter((x) => x.on).map((x) => x.text).sort(), ["Od'd T", 'p1', 'p2', 'pp']);
     assert(!l.tables.some((x) => /dbconnect_history/.test(x.text)));
     assert.equal((await next('state')).on, false);

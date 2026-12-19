@@ -57,7 +57,7 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
       t.table = want !== undefined && names.includes(want) ? want : undefined;
       const show = (x: string) => driver.displayName(x);
       label = t.table === undefined ? now : show(t.table);
-      const columns = t.table === undefined ? [] : (await driver.columns(now, t.table)).map((c) => c.name);
+      const columns = t.table === undefined ? [] : (await driver.columns(now, t.table)).map((c) => ({ name: c.name, key: c.key === 'PRI' }));
       post({ type: 'lists', databases, database: now, tables: names.map((x) => ({ value: x, text: show(x), on: !!on?.has(driver.quoteTable(x, now)) })), table: t.table ?? '', columns });
       await state();
     } catch (e) {
@@ -72,7 +72,7 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
     const t0 = Date.now();
     try {
       const { driver } = await host.open(t.connectionId);
-      const q = { db: t.database, table: t.table, from: m.from, to: m.to, limit: PAGE, next: m.next, op: m.op, find: m.find, column: m.column, exact: m.exact };
+      const q = { db: t.database, table: t.table, from: m.from, to: m.to, limit: PAGE, next: m.next, op: m.op, find: m.find, column: m.column, changed: m.changed, exact: m.exact };
       let r: HistoryPage;
       if (pg) r = await readPgHistory(driver, q, t.table && driver.quoteTable(t.table, t.database));
       else {
@@ -177,7 +177,7 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
     if (m?.type === 'ready') return choose(t.database || undefined, t.table);
     if (m?.type === 'choose') return choose(text(m.database), text(m.table));
     if (m?.type === 'search' && Number.isFinite(m.from) && Number.isFinite(m.to)) {
-      return search({ id: m.id, from: m.from!, to: m.to!, next: text(m.next), op: text(m.op), find: text(m.find), column: text(m.column), exact: m.exact === true });
+      return search({ id: m.id, from: m.from!, to: m.to!, next: text(m.next), op: text(m.op), find: text(m.find), column: text(m.column), changed: m.changed === true, exact: m.exact === true });
     }
     if (m?.type === 'state') return state();
     const job = pg && t.table !== undefined ? { on: turnOn, off: turnOff, clean }[m?.type ?? ''] : undefined;
@@ -195,7 +195,7 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
   panel.webview.html = page('history', PAGE_HTML, PAGE_JS, { conn: nameOf(cfg), pg }, cfg.production);
 }
 
-interface Search { id?: number; from: number; to: number; next?: string; op?: string; find?: string; column?: string; exact?: boolean }
+interface Search { id?: number; from: number; to: number; next?: string; op?: string; find?: string; column?: string; changed?: boolean; exact?: boolean }
 
 const PAGE_HTML = `
 <header><div><div class="sub" id="conn"></div><h1>History of changes</h1></div></header>
@@ -207,7 +207,8 @@ const PAGE_HTML = `
   <div class="f own" hidden><label for="to">To</label><input type="datetime-local" step="1" id="to"></div>
   <span class="line"></span>
   <div class="f"><label for="op">Change</label><select id="op"><option value="">All changes</option><option value="insert">Added rows</option><option value="update">Edited rows</option><option value="delete">Deleted rows</option><option value="other">Other</option></select></div>
-  <div class="f"><label for="column">Look in</label><select id="column"></select></div>
+  <div class="f"><label for="column">Column</label><select id="column"></select></div>
+  <label class="check" id="changedBox" hidden><input type="checkbox" id="changed"> Only when it changed</label>
   <div class="f wide"><label for="find">Value</label><input type="search" id="find" placeholder="For example an id or a name"></div>
   <label class="check"><input type="checkbox" id="exact"> Whole value</label>
   <button class="primary" id="go">Search</button><button type="button" id="stop" hidden>Stop</button><button type="button" id="clear" hidden>Clear filters</button>
@@ -222,7 +223,7 @@ $('conn').textContent = DATA.conn;
 document.head.append(el('style', { textContent: '#form .line { flex-basis: 100%; height: 0; } #form select, #form input:not([type=checkbox]), #form button { height: 30px; } #form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 0 0 12px; } .f { display: flex; flex-direction: column; gap: 4px; } .f label { font-size: 12px; opacity: .8; } .f select { min-width: 120px; max-width: 260px; } .f.wide { flex: 1 1 200px; max-width: 360px; } .check { display: flex; gap: 6px; align-items: center; padding: 6px 0; } mark { background: var(--vscode-editor-findMatchHighlightBackground, #ea5c0055); color: inherit; } .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; } .bar input, .bar select { width: auto !important; } .bar .gap { flex: 1; } #rec { padding: 8px 10px; background: var(--vscode-textCodeBlock-background); } #notes { padding-left: 18px; } #notes:empty { display: none; } .grid { max-height: calc(100vh - 230px); } .grid td { vertical-align: top; } .grid td.v { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 760px; min-width: 300px; } .v > div { max-height: 12em; overflow: auto; } .v b { font-weight: 600; } .old { color: var(--vscode-gitDecoration-deletedResourceForeground, #c74e39); text-decoration: line-through; } .new { color: var(--vscode-gitDecoration-addedResourceForeground, #587c0c); } .insert { color: var(--vscode-gitDecoration-addedResourceForeground, green); } .update { color: var(--vscode-gitDecoration-modifiedResourceForeground, orange); } .delete, .truncate { color: var(--vscode-gitDecoration-deletedResourceForeground, red); } tr.first td { border-top: 2px solid var(--vscode-focusBorder); } .v button { padding: 1px 8px; margin-top: 4px; font-family: var(--vscode-font-family); }' }));
 const p2 = (n) => String(n).padStart(2, '0');
 const local = (d) => d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + 'T' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds());
-let list = [], next, range, running = false, id = 0, ready = false;
+let list = [], next, range, running = false, id = 0, ready = false, keys = new Set();
 // marks what was looked for
 const marked = (v) => {
   const f = range && range.find.toLowerCase(), low = v.toLowerCase(); if (!f || low.length !== v.length) return [v];
@@ -241,7 +242,7 @@ const values = (c, all) => {
     if (c.op === 'update') {
       // a column that did not change is shown when it is the reason why the row was found
       const found = range && range.find && typeof a === 'string' && (!range.column || range.column === c.columns[i]) && a.toLowerCase().includes(range.find.toLowerCase());
-      if (b === a && !all && !found) return;
+      if (!all && (range && range.changed && !c.unsure ? c.columns[i] !== range.column : b === a && !found)) return;
       out.append(el('div', {}, name(c, i), ...(b === a ? [a === 0 ? 'not recorded' : span('', a)] : [b === 0 ? 'not recorded' : span('old', b), ' → ', a === 0 ? 'not recorded' : span('new', a)])));
     } else { const v = c.op === 'insert' ? a : b; if (v !== 0 && v !== undefined) out.append(el('div', {}, name(c, i), span('', v))); }
   });
@@ -251,7 +252,7 @@ const values = (c, all) => {
 const NAMES = { insert: 'added', update: 'edited', delete: 'deleted' };
 const row = (c, first) => {
   const v = el('td', { className: 'v' }); let all = false;
-  const fill = () => { v.replaceChildren(values(c, all)); if (c.op === 'update' && c.columns.length > 1) { const b = el('button', { textContent: all ? 'Only what changed' : 'All columns', onclick: () => { all = !all; fill(); v.querySelector('button').focus(); } }); v.append(b); } };
+  const fill = () => { v.replaceChildren(values(c, all)); if (c.op === 'update' && c.columns.length > 1) { const b = el('button', { textContent: all ? 'Show less' : 'All columns', onclick: () => { all = !all; fill(); v.querySelector('button').focus(); } }); v.append(b); } };
   fill();
   const id = c.key.map((i) => c.columns[i] + ' = ' + ((c.before || c.after)[i])).join(', ');
   return el('tr', { className: first ? 'first' : '', title: 'Transaction ' + c.tx }, el('td', { textContent: local(new Date(c.at)).replace('T', ' ') }), el('td', { textContent: c.by || '-' }), ...($('table').value ? [] : [el('td', { textContent: c.table || '-' })]), el('td', { className: c.op, textContent: NAMES[c.op] || c.op }), el('td', { textContent: id || '-' }), v);
@@ -260,8 +261,8 @@ const draw = () => {
   $('heads').replaceChildren(...['Time', 'By', ...($('table').value ? [] : ['Table']), 'Change', 'Row', 'Values'].map((h) => el('th', { textContent: h })));
   $('rows').replaceChildren(...list.map((c, i) => row(c, i > 0 && list[i - 1].tx !== c.tx)));
   $('grid').hidden = !list.length; $('more').hidden = !next || running;
-  const filtered = range && (range.find || range.op);
-  $('count').textContent = !range ? '' : (list.length ? list.length + (next ? ' or more' : '') + ' change(s)' : 'No changes were found') + (filtered ? ' that fit the filters' : '') + (list.length ? ', oldest first. A blue line separates transactions.' : next ? ' so far. Press Show more to go on.' : '. Try a longer time' + (filtered ? ' or clear the filters.' : '.'));
+  const filtered = range && (range.find || range.op || range.changed);
+  $('count').textContent = !range ? '' : (list.length ? list.length + (next ? ' or more' : '') + ' change(s)' : 'No changes were found') + (filtered ? ' that fit the filters' : '') + (list.length ? ', oldest first. A blue line separates transactions.' : next ? ' so far. Press Show more to go on.' : '. Try a longer time' + (filtered ? (range.changed && range.find ? ', untick "Only when it changed",' : '') + ' or clear the filters.' : '.'));
 };
 const busy = (on) => { running = on; $('stop').hidden = !on || DATA.pg; if (on) { $('error').hidden = true; $('more').hidden = true; $('count').textContent = 'Reading…'; } };
 const problem = (text) => { $('error').textContent = text; $('error').hidden = false; };
@@ -271,7 +272,7 @@ const search = (more) => {
     const minutes = Number($('time').value), now = Date.now();
     const from = minutes ? now - minutes * 60000 : new Date($('from').value).getTime(), to = minutes ? now + 1000 : new Date($('to').value).getTime() + 999;
     if (!(from <= to)) return problem('Choose a start and an end, with the start first.');
-    range = { from, to, op: $('op').value, find: $('find').value.trim(), column: $('column').value, exact: $('exact').checked };
+    range = { from, to, op: $('op').value, find: $('find').value.trim(), column: $('column').value, changed: !$('changedBox').hidden && $('changed').checked, exact: $('exact').checked };
     list = []; next = undefined; $('rows').replaceChildren(); $('grid').hidden = true; $('notes').replaceChildren();
     $('clear').hidden = !range.op && !range.find && !range.column && !range.exact;
   }
@@ -287,9 +288,14 @@ $('time').onchange = () => {
   if (!$('from').value) { $('from').value = local(new Date(Date.now() - 3600000)); $('to').value = local(new Date()); }
   $('from').focus();
 };
-$('op').onchange = () => search(false);
-$('column').onchange = $('exact').onchange = () => { if ($('find').value.trim()) search(false); };
-$('clear').onclick = () => { $('op').value = $('column').value = $('find').value = ''; $('exact').checked = false; search(false); $('find').focus(); };
+// "changed" has a meaning for edited rows of one column
+const box = () => { $('changedBox').hidden = !$('column').value || !['', 'update'].includes($('op').value); };
+$('op').onchange = () => { box(); search(false); };
+// the key of a row hardly ever changes, so there one looks for a value
+$('column').onchange = () => { $('changed').checked = !keys.has($('column').value); box(); search(false); if (!$('changed').checked) $('find').focus(); };
+$('changed').onchange = () => search(false);
+$('exact').onchange = () => { if ($('find').value.trim()) search(false); };
+$('clear').onclick = () => { $('op').value = $('column').value = $('find').value = ''; $('exact').checked = false; box(); search(false); $('find').focus(); };
 $('form').onsubmit = (e) => { e.preventDefault(); search(false); };
 $('more').onclick = () => search(true);
 $('stop').onclick = () => vscode.postMessage({ type: 'stop' });
@@ -304,7 +310,7 @@ window.addEventListener('message', (e) => {
   if (m.type === 'lists') {
     $('db').replaceChildren(...options(m.databases.map((d) => [d, d]), m.database));
     $('table').replaceChildren(...options([['', DATA.pg ? 'All recorded tables' : 'All tables'], ...m.tables.map((t) => [t.value, t.text + (t.on ? ' (recording)' : '')])], m.table));
-    const before = $('column').value; $('column').replaceChildren(...options([['', 'All columns'], ...m.columns.map((c) => [c, c])], before)); if (!$('column').value) $('column').value = '';
+    const before = $('column').value; $('column').replaceChildren(...options([['', 'All columns'], ...m.columns.map((c) => [c.name, c.name])], before)); if (!$('column').value) $('column').value = ''; keys = new Set(m.columns.filter((c) => c.key).map((c) => c.name)); box();
     ready = true; search(false);
   }
   if (m.type === 'state') { $('rec').hidden = !!m.hide; if (m.hide) return; $('recText').textContent = m.text; $('on').hidden = !m.possible || m.on; $('off').hidden = !m.possible || !m.on; $('clean').hidden = !m.possible || !m.some; $('on').className = 'primary'; }

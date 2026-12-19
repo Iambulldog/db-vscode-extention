@@ -142,11 +142,12 @@ export async function readPgHistory(driver: Driver, q: HistoryQuery, table?: str
   const same = (v: string) => (q.exact ? `lower(${v}) = lower(${str(q.find!)})` : `strpos(lower(${v}), lower(${str(q.find!)})) > 0`);
   const value = (c: string) => `EXISTS (SELECT 1 FROM jsonb_each_text(c.${c}) v WHERE ${q.column ? `v.key = ${str(q.column)} AND ` : ''}${same('v.value')})`;
   const op = !q.op ? '' : q.op === 'other' ? " AND c.op = 'truncate'" : ` AND c.op = ${str(q.op)}`;
+  const changed = q.changed && q.column ? ` AND c.op = 'update' AND (c.before -> ${str(q.column)}) IS DISTINCT FROM (c.after -> ${str(q.column)})` : '';
   const find = q.find ? ` AND (${value('before')} OR ${value('after')}${q.column ? '' : ` OR ${same('c.by_user')}`})` : '';
   const rows = (await driver.query(
     `SELECT c.id::text AS id, extract(epoch FROM c.at) * 1000 AS t, c.tx::text AS tx, c.by_user AS u, c.rel::text AS rel, c.sch AS s, c.tbl AS n, c.op AS op, ${text('before')} AS b, ${text('after')} AS a
      FROM ${SCHEMA}.change c
-     WHERE c.at >= to_timestamp(${q.from / 1000}) AND c.at <= to_timestamp(${q.to / 1000})${q.next ? ` AND c.id > ${q.next}` : ''}${only}${op}${find}
+     WHERE c.at >= to_timestamp(${q.from / 1000}) AND c.at <= to_timestamp(${q.to / 1000})${q.next ? ` AND c.id > ${q.next}` : ''}${only}${op}${changed}${find}
      ORDER BY c.id LIMIT ${q.limit + 1}`,
     q.db,
   )).rows;

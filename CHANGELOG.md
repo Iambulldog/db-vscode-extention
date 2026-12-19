@@ -2,6 +2,11 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.1] - 2026-12-20
+
+### Changed
+- **History of Changes:** choose a column to see only the edits that changed it. Before, the column did nothing until a value was typed.
+
 ## [0.9.0] - 2026-12-19
 
 ### Added
