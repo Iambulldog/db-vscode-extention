@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as net from 'net';
-import { Client } from 'ssh2';
+import { Client, ClientChannel } from 'ssh2';
+import { viaSh } from './remoteJob';
 import { ConnectionConfig } from './types';
 
 export interface Tunnel {
@@ -92,4 +93,26 @@ export async function openTunnel(cfg: ConnectionConfig): Promise<Tunnel> {
       client.end();
     },
   };
+}
+
+export function channel(c: Client, script: string): Promise<ClientChannel> {
+  return new Promise((resolve, reject) => c.exec(viaSh(script), (e, ch) => (e ? reject(new Error(`SSH: ${e.message}`)) : resolve(ch))));
+}
+
+/** Run a script on the server and return what it prints. */
+export async function sh(c: Client, script: string, input = ''): Promise<string> {
+  const ch = await channel(c, script);
+  const out: Buffer[] = [];
+  const err: Buffer[] = [];
+  ch.on('data', (d: Buffer) => out.push(d));
+  ch.stderr.on('data', (d: Buffer) => err.push(d));
+  const closed = new Promise<number | null>((r) => {
+    let code: number | null = null;
+    ch.on('exit', (x: number | null) => (code = x));
+    ch.on('close', () => r(code));
+  });
+  ch.end(input);
+  const code = await closed;
+  if (code !== 0) throw new Error(Buffer.concat(err).toString().trim().slice(0, 1000) || (code === null ? 'The SSH connection was lost.' : `The server answered with code ${code}.`));
+  return Buffer.concat(out).toString();
 }

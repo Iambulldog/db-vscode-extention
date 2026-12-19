@@ -2,39 +2,18 @@ import * as crypto from 'crypto';
 import { once } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Client, ClientChannel } from 'ssh2';
+import type { Client } from 'ssh2';
 import * as vscode from 'vscode';
 import { actionLog } from './actionLog';
+import { located } from './docker';
 import { Driver } from './drivers';
-import { FileKind, IDENTITY, Job, JobInfo, PATHS, Place, appName, exportScript, importScript, kindOf, listScript, parseJobs, probeScript, shq, startScript, stopScript, viaSh } from './remoteJob';
+import { FileKind, IDENTITY, Job, JobInfo, PATHS, Place, appName, exportScript, importScript, kindOf, listScript, parseJobs, probeScript, shq, startScript, stopScript } from './remoteJob';
 import { check, work } from './transferView';
-import { connectSsh } from './tunnel';
+import { channel, connectSsh, sh } from './tunnel';
 import { ConnectionConfig } from './types';
 
 const isMy = (cfg: ConnectionConfig) => cfg.type === 'mysql' || cfg.type === 'mariadb';
 const size = (n: number) => (n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(1)} GB`);
-
-function channel(c: Client, script: string): Promise<ClientChannel> {
-  return new Promise((resolve, reject) => c.exec(viaSh(script), (e, ch) => (e ? reject(new Error(`SSH: ${e.message}`)) : resolve(ch))));
-}
-
-/** Run a script on the server and return what it prints. */
-async function sh(c: Client, script: string, input = ''): Promise<string> {
-  const ch = await channel(c, script);
-  const out: Buffer[] = [];
-  const err: Buffer[] = [];
-  ch.on('data', (d: Buffer) => out.push(d));
-  ch.stderr.on('data', (d: Buffer) => err.push(d));
-  const closed = new Promise<number | null>((r) => {
-    let code: number | null = null;
-    ch.on('exit', (x: number | null) => (code = x));
-    ch.on('close', () => r(code));
-  });
-  ch.end(input);
-  const code = await closed;
-  if (code !== 0) throw new Error(Buffer.concat(err).toString().trim().slice(0, 1000) || (code === null ? 'The SSH connection was lost.' : `The server answered with code ${code}.`));
-  return Buffer.concat(out).toString();
-}
 
 /** Why this connection cannot run work on its server, or undefined. */
 function unsupported(cfg: ConnectionConfig) {
@@ -56,12 +35,15 @@ async function rootOf(c: Client) {
 /** Find programs on the server, or in the container of the database, that reach the very database shown in the sidebar. */
 async function findPlace(c: Client, cfg: ConnectionConfig, driver: Driver, db: string): Promise<Place> {
   const wanted = String((await driver.query(isMy(cfg) ? IDENTITY.my : IDENTITY.pg, db)).rows[0]?.i ?? '');
-  const places: Place[] = [{ host: cfg.host, port: cfg.port }];
+  const at = await located(cfg);
+  const places: Place[] = [{ host: at.host, port: at.port }];
   const list = await sh(c, `${PATHS}docker ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null || true`);
   for (const line of list.split('\n').filter(Boolean)) {
     const [name, ports = ''] = line.split('|');
-    const m = new RegExp(`:${cfg.port}->(\\d+)/tcp`).exec(ports);
-    if (m) places.push({ container: name, host: '127.0.0.1', port: Number(m[1]) });
+    const m = new RegExp(`:${at.port}->(\\d+)/tcp`).exec(ports);
+    if (name === cfg.container) places.push({ container: name, host: '127.0.0.1', port: cfg.port });
+    else if (cfg.container) continue;
+    else if (m) places.push({ container: name, host: '127.0.0.1', port: Number(m[1]) });
     else if (name === cfg.host) places.push({ container: name, host: '127.0.0.1', port: cfg.port });
   }
   const why: string[] = [];

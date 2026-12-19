@@ -2,6 +2,7 @@ import * as mysql from 'mysql2/promise';
 import { Client as PgClient, types as pgTypes } from 'pg';
 import { Db, MongoClient } from 'mongodb';
 import { parseMongoStatement } from './mongoQuery';
+import { located } from './docker';
 import { openTunnel, Tunnel } from './tunnel';
 import { MssqlDriver, OracleDriver, RedisDriver } from './moreDrivers';
 import * as tls from 'tls';
@@ -100,7 +101,7 @@ class MysqlDriver implements Driver {
       ssl: this.cfg.ssl ? ({ rejectUnauthorized: verify, verifyIdentity: verify } as never) : undefined,
       multipleStatements: false,
       // password exchange without TLS is only allowed to this computer
-      allowPublicKeyRetrieval: !this.cfg.ssl && (isLoopback(this.cfg.host) || !!this.cfg.tlsServerName),
+      allowPublicKeyRetrieval: !this.cfg.ssl && (isLoopback(this.cfg.host) || !!this.cfg.tlsServerName || !!this.cfg.container),
       // count rows that matched, so a same-value update is not mistaken for a missing row
       flags: ['+FOUND_ROWS'],
       dateStrings: true,
@@ -789,7 +790,7 @@ export class DriverPool {
     let p = this.drivers.get(cfg.id);
     if (!p) {
       p = (async () => {
-        const d = createDriver(cfg);
+        const d = createDriver(await located(cfg));
         try {
           await d.connect();
         } catch (e) {
@@ -819,7 +820,7 @@ export class DriverPool {
 }
 
 export async function testConnection(cfg: ConnectionConfig): Promise<string> {
-  const d = createDriver(cfg);
+  const d = createDriver(await located(cfg));
   try {
     await d.connect();
     return await d.version();

@@ -21,6 +21,7 @@ Changing the **Server Type** tab in the connect form switches the default port a
 ## Features
 
 - **Sidebar tree:** Connection → Database → Table/Collection → Column. Primary-key columns show a key icon. PostgreSQL shows Databases → Schemas → Tables, Views, Functions and more; Redis keys are grouped by `:`.
+- **Docker:** **Find in Docker…** in the connect form lists the database containers on your SSH server, or on the machine of the VS Code window (the remote one in a Remote-SSH window). Choose one; its address is looked up each time you connect, so it still works after the container got a new IP. A published port is not needed on Linux. Your user must be allowed to use `docker`.
 - **Folders:** **New Folder** above the sidebar makes a folder for connections. Drag a connection into it, or right-click and choose **Move to Folder…**. Drop it on the empty part of the sidebar to take it out. Deleting a folder keeps its connections.
 - **Connect form:** Name, Folder, Server Type, Host, Port, Username, Password, Database, Socket Path, Timeout, SSL, and an optional SSH tunnel. **Test Connection** checks the settings before you save.
 - **Secure passwords:** database and SSH passwords are stored in VS Code SecretStorage, never in settings. When editing, leave the password field empty to keep the saved one.

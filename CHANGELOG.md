@@ -2,6 +2,14 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] - 2026-12-19
+
+### Added
+- **Find in Docker…** in the connect form: choose a database container, also over SSH or in a Remote-SSH window. Its address is looked up at each connect.
+
+### Fixed
+- **Server Jobs** could show a job as "ended without a result" when it finished at the moment the page was refreshed.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added

@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { ConnectionStore } from './connectionStore';
+import { findContainers, innerPort } from './docker';
 import { testConnection } from './drivers';
 import { maskSecrets } from './mask';
 import { ConnectionConfig, DEFAULT_PORTS, DbType, TYPE_LABELS, hostProblem } from './types';
@@ -62,7 +63,8 @@ export function openConnectionForm(
       name: data.name.trim() || `${data.host}:${data.port}`,
       group: data.group.trim() || undefined,
       type: data.type,
-      host: data.host.trim(),
+      host: data.container || data.host.trim(),
+      container: data.container || undefined,
       port: Number(data.port) || DEFAULT_PORTS[data.type],
       username: data.username,
       password,
@@ -92,7 +94,18 @@ export function openConnectionForm(
     const bad = hostProblem(cfg.host) || (cfg.ssh?.enabled ? hostProblem(cfg.ssh.host) : undefined);
     if (bad) return void panel.webview.postMessage({ cmd: 'status', ok: false, text: bad });
     const secrets = [cfg.password, cfg.ssh?.password, cfg.ssh?.passphrase];
-    if (msg.cmd === 'test') {
+    if (msg.cmd === 'docker') {
+      const place = cfg.ssh ? cfg.ssh.host : vscode.env.remoteName ? 'the remote machine of this window' : 'this computer';
+      try {
+        const list = await findContainers(cfg);
+        if (!list.length) return void panel.webview.postMessage({ cmd: 'status', ok: false, text: `No running database container was found on ${place}.` });
+        const items = list.map((c) => ({ label: c.name, description: `${TYPE_LABELS[c.type!]} · ${c.image}`, detail: c.server ? undefined : 'Runs another program, so it may not be the database itself', c }));
+        const pick = (await vscode.window.showQuickPick(items, { placeHolder: `Database containers on ${place}`, matchOnDescription: true }))?.c;
+        panel.webview.postMessage(pick ? { cmd: 'container', name: pick.name, type: pick.type, port: innerPort(pick) } : { cmd: 'clear' });
+      } catch (e) {
+        panel.webview.postMessage({ cmd: 'status', ok: false, text: maskSecrets((e as Error).message, secrets) });
+      }
+    } else if (msg.cmd === 'test') {
       try {
         const v = await testConnection(cfg);
         panel.webview.postMessage({ cmd: 'status', ok: true, text: `Connected · server version ${v}` });
@@ -113,6 +126,7 @@ interface FormData {
   group: string;
   type: DbType;
   host: string;
+  container: string;
   port: string;
   username: string;
   password: string;
@@ -197,9 +211,11 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
   </div>
 
   <div class="row">
-    <label class="req" for="host">Host</label><input type="text" id="host" value="${esc(c.host)}">
+    <label class="req" for="host">Host</label><input type="text" id="host" value="${esc(c.host)}" ${c.container ? 'disabled' : ''}>
     <label class="req" for="port">Port</label>
     <div class="port"><button type="button" id="dec">−</button><input type="number" id="port" value="${esc(c.port)}"><button type="button" id="inc">+</button></div>
+    <label></label><span class="check"><button type="button" class="btn secondary" id="docker">Find in Docker…</button><button type="button" class="btn secondary" id="noDocker">Type an address</button></span>
+    <label></label><span id="dockerNote" style="opacity:.7;font-size:12px">Docker container. Its address is looked up each time you connect; the port is the one inside the container.</span>
   </div>
   <div class="row">
     <label class="req" for="username">Username</label><input type="text" id="username" value="${esc(c.username)}">
@@ -254,6 +270,7 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
   const $ = (id) => document.getElementById(id);
   let type = ${JSON.stringify(c.type)};
   let passwordChanged = false;
+  let container = ${JSON.stringify(c.container ?? '').replace(/</g, '\\u003c')};
   $('password').addEventListener('input', () => passwordChanged = true);
   document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => {
     const prevDefault = document.querySelector('.tab.active')?.dataset.port;
@@ -278,6 +295,28 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     b.onclick = () => { const show = input.type === 'password'; input.type = show ? 'text' : 'password'; b.style.opacity = show ? 1 : ''; };
     wrap.appendChild(b);
   });
+  const syncDocker = () => {
+    $('host').disabled = !!container;
+    $('noDocker').style.display = $('dockerNote').style.display = container ? '' : 'none';
+  };
+  syncDocker();
+  $('docker').onclick = () => {
+    if ($('sshEnabled').checked && !$('sshHost').value) return status(false, 'SSH host is required');
+    status(true, 'Looking for containers…'); vscode.postMessage({ cmd: 'docker', data: data() });
+  };
+  $('noDocker').onclick = () => { container = ''; $('host').value = '127.0.0.1'; syncDocker(); $('host').focus(); };
+  const useContainer = (m) => {
+    document.querySelector('.tab[data-type="' + m.type + '"]').click();
+    container = m.name;
+    $('host').value = m.name; $('port').value = m.port; $('socketPath').value = '';
+    if (!$('name').value) $('name').value = m.name;
+    if ($('username').value === 'root' && m.type !== 'mysql' && m.type !== 'mariadb') $('username').value = { postgres: 'postgres', sqlserver: 'sa' }[m.type] || '';
+    // database images have no certificate that could be checked, and this way is inside one machine
+    $('ssl').checked = m.type === 'sqlserver'; $('sslSelfSigned').checked = m.type === 'sqlserver';
+    syncType(); syncDocker();
+    status(true, 'Container chosen. Check the user name, type the password and test the connection.' + (m.type === 'sqlserver' ? '' : ' SSL was turned off, because database containers normally do not have it.'));
+    $('username').focus();
+  };
   let sshSecretChanged = false;
   ['sshPassword', 'sshPassphrase'].forEach((id) => $(id).addEventListener('input', () => sshSecretChanged = true));
   const syncSsh = () => {
@@ -291,7 +330,7 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
   $('inc').onclick = () => $('port').value = Number($('port').value) + 1;
   const data = () => ({
     name: $('name').value, group: $('group').value, type,
-    host: $('host').value, port: $('port').value, username: $('username').value,
+    host: $('host').value, container, port: $('port').value, username: $('username').value,
     password: $('password').value, passwordChanged,
     database: $('database').value, socketPath: $('socketPath').value,
     connectTimeout: $('connectTimeout').value, ssl: $('ssl').checked, sslSelfSigned: $('sslSelfSigned').checked, authSource: $('authSource').value,
@@ -306,7 +345,11 @@ function html(nonce: string, csp: string, c: Omit<ConnectionConfig, 'password'>,
     if ($('sshEnabled').checked && !$('sshHost').value) return status(false, 'SSH host is required');
     vscode.postMessage({ cmd: 'save', data: data() });
   };
-  window.addEventListener('message', (e) => { if (e.data.cmd === 'status') status(e.data.ok, e.data.text); });
+  window.addEventListener('message', (e) => {
+    if (e.data.cmd === 'status') status(e.data.ok, e.data.text);
+    if (e.data.cmd === 'clear') $('status').className = '';
+    if (e.data.cmd === 'container') useContainer(e.data);
+  });
 </script>
 </body></html>`;
 }

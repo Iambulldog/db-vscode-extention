@@ -21,6 +21,8 @@ export interface ConnectionConfig {
   port: number;
   username: string;
   database?: string;
+  /** Docker container to connect to: its address is looked up each time, and `port` is the port inside it */
+  container?: string;
   socketPath?: string;
   connectTimeout?: number;
   ssl?: boolean;

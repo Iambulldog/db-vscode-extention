@@ -175,14 +175,17 @@ kill -KILL -- "-$p" 2>/dev/null
 [ -e "$D/exit" ] || { date +%s >"$D/end"; echo 143 >"$D/exit"; }
 `;
 
+/** Whether a job is alive is asked before its result is read: one that ends in between has then written its result. */
 export const listScript = (root: string) => `${ALIVE}date +%s | sed 's/^/@now /'
 for D in ${shq(root)}/jobs/*/; do
 D=\${D%/}; [ -f "$D/info" ] || continue
+[ -f "$D/start" ] || [ -n "$(find "$D/info" -mmin +1)" ] || continue
+a=; alive "$D" && a='@alive 1'
 echo "@job \${D##*/}"
+echo "$a"
 sed 's/^/@info /' "$D/info"
 for k in start end exit step; do [ -f "$D/$k" ] && echo "@$k $(head -n 1 "$D/$k")"; done
 if [ ! -f "$D/exit" ]; then
-if alive "$D"; then echo "@alive 1"; fi
 q=$(cat "$D/feed" 2>/dev/null) && sed -n 's/^pos:[^0-9]*/@pos /p' "/proc/$q/fdinfo/0" 2>/dev/null
 fi
 o=$(cat "$D/target" 2>/dev/null); for x in "$o" "$o.part"; do [ -n "$o" ] && [ -f "$x" ] && echo "@size $(wc -c <"$x" | tr -d ' ')"; done
