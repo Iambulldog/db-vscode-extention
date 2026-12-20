@@ -223,6 +223,8 @@ const ENCODINGS: Record<string, string> = {
   latin1: 'windows-1252', tis620: 'windows-874', cp1251: 'windows-1251', cp1250: 'windows-1250', cp1256: 'windows-1256', cp1257: 'windows-1257', latin2: 'iso-8859-2', latin5: 'windows-1254', greek: 'iso-8859-7',
   koi8r: 'koi8-r', koi8u: 'koi8-u', gbk: 'gbk', gb2312: 'gbk', gb18030: 'gb18030', big5: 'big5', sjis: 'shift_jis', cp932: 'shift_jis', ujis: 'euc-jp', eucjpms: 'euc-jp', euckr: 'euc-kr', ucs2: 'utf-16be', utf16: 'utf-16be', utf16le: 'utf-16le',
 };
+/** text in such a character set is kept as 0x…, as binary values are */
+export const hexCharset = (cs: string | null) => !cs || !(/^(utf8|utf8mb3|utf8mb4|ascii)$/.test(cs) || ENCODINGS[cs]);
 const hex = (b: Buffer) => '0x' + b.toString('hex');
 function textOf(b: Buffer, known?: KnownColumn): string {
   const cs = known?.charset ?? (known ? 'binary' : 'utf8mb4');

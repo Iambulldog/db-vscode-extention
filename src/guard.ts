@@ -185,6 +185,8 @@ export function readOnlyDriver(d: Driver, cfg: ConnectionConfig): Driver {
       if (cfg.type !== 'mongodb' && cfg.type !== 'redis' && /^\s*(BEGIN|START|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|END|ABORT)\b/i.test(bare(sql, cfg.type))) throw new Error('A read-only connection needs no transaction statements. Run the SELECT alone.');
       return d.query(sql, db, opts);
     },
+    // looking is allowed: that transaction is always rolled back
+    session: async (db, commit, work) => { if (commit) throw new ReadOnlyError(); return d.session!(db, false, (s) => work({ rows: s.rows, run: no })); },
     updateRows: no, updateRow: no, deleteRows: no, runDdl: no,
     editInfo: async () => ({ reason: 'This connection is read-only. You can change that in its settings.' }),
     transfer: async (db) => refusing(await d.transfer!(db), /^(beginWrite|insert|script|afterImport)$/),

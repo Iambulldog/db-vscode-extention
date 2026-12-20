@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs/promises';
 import * as vscode from 'vscode';
+import { WIDTHS_CSS, WIDTHS_JS } from './columnWidths';
 import { actionLog } from './actionLog';
 import { CELL_MENU_CSS, CELL_MENU_HTML, cellMenuScript } from './cellMenu';
 import { COPY_STYLES, formatRows, parseRow, quote, textOf } from './cellTools';
@@ -336,7 +337,7 @@ function render(blocks: ResultBlock[], csp: string, nonce: string, box?: SqlBox,
   td[data-fk] { position: relative; padding-right: 24px; }
   td[data-fk]::after { content: '↗'; position: absolute; right: 0; top: 0; bottom: 0; width: 20px; display: grid; place-items: center; cursor: pointer; opacity: .55; color: var(--vscode-textLink-foreground); }
   td[data-fk]:hover::after { opacity: 1; } td[data-fk]:has(input)::after { display: none; }
-  #back { margin-bottom: 8px; }
+  #back { margin-bottom: 8px; }${WIDTHS_CSS}
   tr.new td { border-top-style: dashed; }
   td.ed { cursor: cell; }
   td.dirty { background: var(--vscode-diffEditor-insertedTextBackground, rgba(80,200,120,.25)) !important; outline: 1px solid var(--vscode-focusBorder); }
@@ -461,6 +462,7 @@ ${CELL_MENU_CSS}${conn?.production ? PRODUCTION_CSS : ''}
     }
   });
 ${cellMenuScript(json(blocks.map((b, i) => ({ fn: !!b.edit?.expressions, remove: !!b.edit?.remove, links: i ? [] : (more.links ?? []).map((l) => ({ ...l, at: l.columns.map((c) => b.result?.columns.indexOf(c) ?? -1) })) }))))}
+${WIDTHS_JS}
 </script>${box ? `<script nonce="${nonce}">${boxScript(box)}</script>` : ''}</body></html>`;
 }
 

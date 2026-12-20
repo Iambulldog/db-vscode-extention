@@ -21,6 +21,7 @@ import { Host, openInspector, openSchemaEditor, openTableEditor } from './struct
 import { ForeignKey, foreignKeys, followSql } from './foreignKeys';
 import { hasProcesses } from './processes';
 import { openHistory } from './historyView';
+import { filterRows, searchTree } from './treeSearch';
 import { hasLog } from './logStatus';
 import { openLogStatus } from './logView';
 import { openProcesses } from './processView';
@@ -88,12 +89,14 @@ export function activate(ctx: vscode.ExtensionContext) {
   const store = new ConnectionStore(ctx);
   const pool = new DriverPool();
   const tree = new DbTreeProvider(store, pool);
+  const view = vscode.window.createTreeView('dbConnect.connections', { treeDataProvider: tree, dragAndDropController: tree });
   /** which connection/database each SQL document runs against */
   const targets = new Map<string, QueryTarget>();
 
   const home = vscode.window.createStatusBarItem('dbConnect.home', vscode.StatusBarAlignment.Left, 51);
   home.name = 'DB Connect';
-  home.text = '$(database) DB Connect';
+  home.text = '$(dbconnect-logo)';
+  home.accessibilityInformation = { label: 'Open DB Connect' };
   home.tooltip = 'Open DB Connect';
   home.command = 'workbench.view.extension.dbConnect';
   home.show();
@@ -765,7 +768,12 @@ export function activate(ctx: vscode.ExtensionContext) {
       }, splitAt),
       '.', ' ',
     ),
-    vscode.window.createTreeView('dbConnect.connections', { treeDataProvider: tree, dragAndDropController: tree }),
+    view,
+    view.onDidExpandElement((e) => tree.folded(e.element, true)),
+    view.onDidCollapseElement((e) => tree.folded(e.element, false)),
+    vscode.commands.registerCommand('dbConnect.search', () => searchTree(tree, view)),
+    vscode.commands.registerCommand('dbConnect.filterRows', (n?: DbNode) => n?.kind === 'search' && filterRows(tree, view, n)),
+    vscode.commands.registerCommand('dbConnect.clearFilter', (n?: DbNode) => n?.kind === 'search' && tree.setFilter(n.scope!, '')),
     vscode.window.onDidChangeActiveTextEditor(updateStatus),
 
     vscode.commands.registerCommand('dbConnect.addConnection', (n?: DbNode) => openConnectionForm(store, undefined, undefined, n?.kind === 'group' ? n.group : undefined)),

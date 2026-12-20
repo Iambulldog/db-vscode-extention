@@ -3,16 +3,21 @@ import { actionLog } from './actionLog';
 import { readBinlog } from './binlogRead';
 import { Change, HistoryPage, sizeText, when } from './changes';
 import { looksSecret, oldEntries, pgHistoryState, readPgHistory, recordedTables, turnOffSql, turnOnSql } from './pgHistory';
+import { Plan, Stale, canUndo, planUndo, scriptOf, undo } from './restore';
 import { Host, openPanel, page } from './structureView';
 import { ConnectionConfig, nameOf } from './types';
 
 const PAGE = 300;
+/** for "Load all" */
+const BIG_PAGE = 2000;
 /** longer values are cut on the page */
 const LONG = 4000;
+/** rows of the list of what undoing would do */
+const SHOWN = 300;
 const cut = (v: string | null | undefined) => (typeof v === 'string' && v.length > LONG ? `${v.slice(0, LONG)}… (${v.length} characters)` : v);
 /** undefined would be lost on the way to the page: it becomes 0 */
 const forPage = (c: Change) => ({
-  ...c, sql: c.sql && cut(actionLog.mask(c.sql)),
+  ...c, can: canUndo(c), sql: c.sql && cut(actionLog.mask(c.sql)),
   before: c.before?.map((v) => (v === undefined ? 0 : cut(v))), after: c.after?.map((v) => (v === undefined ? 0 : cut(v))),
 });
 
@@ -30,6 +35,9 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
   let closed = false;
   let reading: AbortController | undefined;
   let busy = false;
+  /** what the page shows, with the whole values */
+  let loaded = new Map<string, Change>();
+  let chosen: { changes: Change[]; overwrite: boolean; plan: Plan } | undefined;
   panel.onDidDispose(() => {
     closed = true;
     open.delete(cfg.id);
@@ -72,7 +80,7 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
     const t0 = Date.now();
     try {
       const { driver } = await host.open(t.connectionId);
-      const q = { db: t.database, table: t.table, from: m.from, to: m.to, limit: PAGE, next: m.next, op: m.op, find: m.find, column: m.column, changed: m.changed, exact: m.exact };
+      const q = { db: t.database, table: t.table, from: m.from, to: m.to, limit: m.all ? BIG_PAGE : PAGE, next: m.next, op: m.op, find: m.find, column: m.column, changed: m.changed, exact: m.exact };
       let r: HistoryPage;
       if (pg) r = await readPgHistory(driver, q, t.table && driver.quoteTable(t.table, t.database));
       else {
@@ -80,6 +88,8 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
         r = await readBinlog(driver, driver.binlog, q, (text) => { if (reading === mine) post({ type: 'progress', id: m.id, text }); }, mine.signal);
       }
       if (reading !== mine) return;
+      if (!m.next) loaded = new Map();
+      for (const c of r.changes) loaded.set(c.id, c);
       actionLog.log(`History of ${label}`, `${r.changes.length} change(s)`, Date.now() - t0);
       post({ type: 'changes', id: m.id, add: !!m.next, next: r.next, notes: r.notes, changes: r.changes.map(forPage) });
     } catch (e) {
@@ -120,6 +130,43 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
       throw e;
     }
     host.changed(t.connectionId);
+  };
+
+  const plan = async (ids: unknown, overwrite: boolean) => {
+    chosen = undefined;
+    const want = new Set(Array.isArray(ids) ? ids : []);
+    const changes = [...loaded.values()].filter((c) => want.has(c.id));
+    const { driver, cfg: now } = await host.open(t.connectionId);
+    const p = await planUndo(driver, t.database, pg, changes, overwrite);
+    chosen = { changes, overwrite, plan: p };
+    const sql = p.steps.slice(0, SHOWN).map((s) => s.sql).join('\n');
+    post({
+      type: 'plan', changes: changes.length, total: p.steps.length, readOnly: !!now.readOnly, skippedTotal: p.skipped.length, skipped: p.skipped.slice(0, SHOWN), sql: cut(sql.slice(0, 200_000)),
+      steps: p.steps.slice(0, SHOWN).map((s) => ({ table: s.table, kind: s.kind, key: s.key, kept: s.kept, missing: s.missing, values: s.values.map((v) => ({ name: v.name, from: cut(v.from), to: cut(v.to) })) })),
+    });
+  };
+  const runUndo = async () => {
+    if (!chosen?.plan.steps.length) return;
+    const { changes, overwrite, plan: p } = chosen;
+    const at = await host.open(t.connectionId);
+    if (at.cfg.readOnly) throw new Error('This connection is read-only, so nothing is changed from here.');
+    const n = (kind: string) => p.steps.filter((s) => s.kind === kind).length;
+    const what = [[n('insert'), 'deleted row(s) come back'], [n('update'), 'row(s) get their old values'], [n('delete'), 'added row(s) are deleted']].filter(([x]) => x).map((x) => x.join(' ')).join('\n');
+    const tables = [...new Set(p.steps.map((s) => s.table))];
+    const detail = `${what}\n\nIn: ${tables.slice(0, 10).join(', ')}${tables.length > 10 ? ' and more' : ''}\n${overwrite ? '\nValues that were changed later are overwritten too.\n' : ''}\nEverything is saved or nothing. The rows are locked until it is done.`;
+    if ((await vscode.window.showWarningMessage(`${at.cfg.production ? 'PRODUCTION: ' : ''}Undo ${changes.length} change(s) in "${t.database}"?`, { modal: true, detail }, 'Undo')) !== 'Undo') return;
+    const { driver } = await host.open(t.connectionId);
+    const t0 = Date.now();
+    try {
+      await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Undo' }, (bar) => undo(driver, t.database, pg, changes, overwrite, p, (done) => bar.report({ message: `${done} of ${p.steps.length} row(s)` })));
+    } catch (e) {
+      const text = fail('Undo in', e);
+      if (e instanceof Stale) await plan(changes.map((c) => c.id), overwrite);
+      return post({ type: 'planError', text });
+    }
+    actionLog.log(`Undo in ${label}`, `${p.steps.length} row(s)`, Date.now() - t0);
+    chosen = undefined;
+    post({ type: 'undone', text: `Done: ${what.replace(/\n/g, ', ')}.` });
   };
 
   const turnOn = async () => {
@@ -171,15 +218,29 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
     await ddl('Delete old history', `Delete ${r.n} entries of the history?`, `They are older than ${Number(typed)} day(s) and belong to: ${r.t}.\nThey are deleted for good. Your tables do not change. PostgreSQL uses the freed space again for new entries.\n\nDELETE ${what}`, 'Delete', `DELETE ${what}`);
   };
 
-  panel.webview.onDidReceiveMessage(async (m: { type?: string; database?: string; table?: string } & Partial<Search>) => {
+  panel.webview.onDidReceiveMessage(async (m: { type?: string; database?: string; table?: string; ids?: unknown; overwrite?: boolean } & Partial<Search>) => {
     const text = (v: unknown) => (typeof v === 'string' && v ? v.slice(0, 1000) : undefined);
     if (m?.type === 'stop') return reading?.abort();
     if (m?.type === 'ready') return choose(t.database || undefined, t.table);
     if (m?.type === 'choose') return choose(text(m.database), text(m.table));
     if (m?.type === 'search' && Number.isFinite(m.from) && Number.isFinite(m.to)) {
-      return search({ id: m.id, from: m.from!, to: m.to!, next: text(m.next), op: text(m.op), find: text(m.find), column: text(m.column), changed: m.changed === true, exact: m.exact === true });
+      return search({ id: m.id, from: m.from!, to: m.to!, next: text(m.next), op: text(m.op), find: text(m.find), column: text(m.column), changed: m.changed === true, exact: m.exact === true, all: m.all === true });
     }
     if (m?.type === 'state') return state();
+    if (m?.type === 'script') return chosen && host.script(t.connectionId, t.database, scriptOf(chosen.plan, pg, when(Date.now())));
+    if (m?.type === 'plan' || m?.type === 'undo') {
+      if (busy) return post({ type: 'planError', text: 'Wait until the last step is finished.' });
+      busy = true;
+      try {
+        await (m.type === 'plan' ? plan(m.ids, m.overwrite === true) : runUndo());
+      } catch (e) {
+        post({ type: 'planError', text: fail('Undo in', e) });
+      } finally {
+        busy = false;
+        post({ type: 'ready' });
+      }
+      return;
+    }
     const job = pg && t.table !== undefined ? { on: turnOn, off: turnOff, clean }[m?.type ?? ''] : undefined;
     if (!job || busy) return;
     busy = true;
@@ -195,7 +256,7 @@ export function openHistory(host: Host, cfg: ConnectionConfig, database?: string
   panel.webview.html = page('history', PAGE_HTML, PAGE_JS, { conn: nameOf(cfg), pg }, cfg.production);
 }
 
-interface Search { id?: number; from: number; to: number; next?: string; op?: string; find?: string; column?: string; changed?: boolean; exact?: boolean }
+interface Search { id?: number; from: number; to: number; next?: string; op?: string; find?: string; column?: string; changed?: boolean; exact?: boolean; all?: boolean }
 
 const PAGE_HTML = `
 <header><div><div class="sub" id="conn"></div><h1>History of changes</h1></div></header>
@@ -215,15 +276,22 @@ const PAGE_HTML = `
 </form>
 <div class="bar" id="rec" hidden><span id="recText" role="status"></span><button id="on" hidden>Turn on…</button><button id="off" hidden>Turn off…</button><button id="clean" hidden>Delete old entries…</button></div>
 <div class="error" id="error" role="alert" hidden></div><ul id="notes" class="note"></ul><p class="note" id="count" role="status">Loading…</p>
+<div class="bar" id="pick" hidden><span id="picked" role="status"></span><button class="primary" id="plan">Undo…</button><button id="none">Select nothing</button></div>
 <div class="grid" id="grid" hidden><table><thead><tr id="heads"></tr></thead><tbody id="rows"></tbody></table></div>
-<p><button id="more" hidden>Show more</button></p>`;
+<p><button id="more" hidden>Show more</button> <button id="all" hidden title="Up to 10,000 changes">Load all</button></p>
+<dialog id="undo" aria-labelledby="undoTitle"><h1 id="undoTitle"></h1>
+  <p id="later"><label for="overwrite">If a value was changed again later</label> <select id="overwrite"><option value="">Keep the later value</option><option value="1">Overwrite it</option></select></p>
+  <div class="error" id="undoError" role="alert" hidden></div><p class="note" id="undoText" role="status"></p>
+  <div id="undoBody"><div class="grid" id="steps"><table><thead><tr><th>Table</th><th>Row</th><th>What happens</th><th>Values</th></tr></thead><tbody id="stepRows"></tbody></table></div>
+  <details id="skippedBox"><summary id="skippedText"></summary><ul id="skipped"></ul></details><details id="sqlBox"><summary>SQL</summary><pre id="undoSql"></pre></details></div>
+  <div class="bar end"><button class="primary" id="run">Undo…</button><button id="toScript" title="Open the SQL in an editor without running it">Open as script</button><button id="close">Close</button></div></dialog>`;
 
 const PAGE_JS = `
 $('conn').textContent = DATA.conn;
-document.head.append(el('style', { textContent: '#form .line { flex-basis: 100%; height: 0; } #form select, #form input:not([type=checkbox]), #form button { height: 30px; } #form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 0 0 12px; } .f { display: flex; flex-direction: column; gap: 4px; } .f label { font-size: 12px; opacity: .8; } .f select { min-width: 120px; max-width: 260px; } .f.wide { flex: 1 1 200px; max-width: 360px; } .check { display: flex; gap: 6px; align-items: center; padding: 6px 0; } mark { background: var(--vscode-editor-findMatchHighlightBackground, #ea5c0055); color: inherit; } .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; } .bar input, .bar select { width: auto !important; } .bar .gap { flex: 1; } #rec { padding: 8px 10px; background: var(--vscode-textCodeBlock-background); } #notes { padding-left: 18px; } #notes:empty { display: none; } .grid { max-height: calc(100vh - 230px); } .grid td { vertical-align: top; } .grid td.v { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 760px; min-width: 300px; } .v > div { max-height: 12em; overflow: auto; } .v b { font-weight: 600; } .old { color: var(--vscode-gitDecoration-deletedResourceForeground, #c74e39); text-decoration: line-through; } .new { color: var(--vscode-gitDecoration-addedResourceForeground, #587c0c); } .insert { color: var(--vscode-gitDecoration-addedResourceForeground, green); } .update { color: var(--vscode-gitDecoration-modifiedResourceForeground, orange); } .delete, .truncate { color: var(--vscode-gitDecoration-deletedResourceForeground, red); } tr.first td { border-top: 2px solid var(--vscode-focusBorder); } .v button { padding: 1px 8px; margin-top: 4px; font-family: var(--vscode-font-family); }' }));
+document.head.append(el('style', { textContent: '#form .line { flex-basis: 100%; height: 0; } #form select, #form input:not([type=checkbox]), #form button { height: 30px; } #form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 0 0 12px; } .f { display: flex; flex-direction: column; gap: 4px; } .f label { font-size: 12px; opacity: .8; } .f select { min-width: 120px; max-width: 260px; } .f.wide { flex: 1 1 200px; max-width: 360px; } .check { display: flex; gap: 6px; align-items: center; padding: 6px 0; } mark { background: var(--vscode-editor-findMatchHighlightBackground, #ea5c0055); color: inherit; } .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; } .bar input, .bar select { width: auto !important; } .bar .gap { flex: 1; } #rec { padding: 8px 10px; background: var(--vscode-textCodeBlock-background); } #notes { padding-left: 18px; } #notes:empty { display: none; } .grid { max-height: calc(100vh - 230px); } .grid td { vertical-align: top; } .grid td.v { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 760px; min-width: 300px; } .v > div { max-height: 12em; overflow: auto; } .v b { font-weight: 600; } .old { color: var(--vscode-gitDecoration-deletedResourceForeground, #c74e39); text-decoration: line-through; } .new { color: var(--vscode-gitDecoration-addedResourceForeground, #587c0c); } .insert { color: var(--vscode-gitDecoration-addedResourceForeground, green); } .update { color: var(--vscode-gitDecoration-modifiedResourceForeground, orange); } .delete, .truncate { color: var(--vscode-gitDecoration-deletedResourceForeground, red); } tr.first td { border-top: 2px solid var(--vscode-focusBorder); } td.k, th.k { width: 16px; } #undo { color: inherit; background: var(--vscode-editor-background, #1e1e1e); border: 1px solid var(--vscode-focusBorder); border-radius: 6px; padding: 16px 20px; width: min(1000px, 92vw); box-sizing: border-box; max-height: 92vh; } #undo::backdrop { background: #0008; } #undo select { width: auto; } #undo .grid { max-height: 42vh; } #undo details { margin: 10px 0; } #undo summary { cursor: pointer; } #undo ul, #undo pre { max-height: 24vh; overflow: auto; } #undo ul { padding-left: 18px; } .end { margin: 14px 0 0; } .v button { padding: 1px 8px; margin-top: 4px; font-family: var(--vscode-font-family); }' }));
 const p2 = (n) => String(n).padStart(2, '0');
 const local = (d) => d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + 'T' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds());
-let list = [], next, range, running = false, id = 0, ready = false, keys = new Set();
+let list = [], next, range, running = false, id = 0, ready = false, keys = new Set(), picked = new Set(), last = -1, loadAll = false, planning = false;
 // marks what was looked for
 const marked = (v) => {
   const f = range && range.find.toLowerCase(), low = v.toLowerCase(); if (!f || low.length !== v.length) return [v];
@@ -250,21 +318,37 @@ const values = (c, all) => {
   return out;
 };
 const NAMES = { insert: 'added', update: 'edited', delete: 'deleted' };
-const row = (c, first) => {
+const picks = () => {
+  $('pick').hidden = !picked.size; $('picked').textContent = picked.size + ' change(s) selected';
+  const can = list.filter((c) => c.can), box = $('everything'); if (box) { box.checked = !!can.length && can.every((c) => picked.has(c.id)); box.indeterminate = !!picked.size && !box.checked; box.disabled = !can.length; }
+};
+const tick = (c, i) => {
+  const box = el('input', { type: 'checkbox', checked: picked.has(c.id), disabled: !c.can, ariaLabel: 'Select this change', title: c.can ? 'Select to undo. Shift+click selects a range.' : c.unsure ? 'The table looked different then, so this cannot be undone here.' : c.op === 'truncate' || c.op === 'statement' ? 'The old values were not recorded, so this cannot be undone here.' : 'This table has no primary key, so the row cannot be found again safely.' });
+  box.onclick = (e) => {
+    const from = e.shiftKey && last >= 0 ? Math.min(last, i) : i, to = e.shiftKey && last >= 0 ? Math.max(last, i) : i;
+    for (let k = from; k <= to; k++) if (list[k].can) { picked[box.checked ? 'add' : 'delete'](list[k].id); const b = $('rows').children[k].querySelector('input'); if (b) b.checked = box.checked; }
+    last = i; picks();
+  };
+  return el('td', { className: 'k' }, box);
+};
+const row = (c, first, i) => {
   const v = el('td', { className: 'v' }); let all = false;
   const fill = () => { v.replaceChildren(values(c, all)); if (c.op === 'update' && c.columns.length > 1) { const b = el('button', { textContent: all ? 'Show less' : 'All columns', onclick: () => { all = !all; fill(); v.querySelector('button').focus(); } }); v.append(b); } };
   fill();
   const id = c.key.map((i) => c.columns[i] + ' = ' + ((c.before || c.after)[i])).join(', ');
-  return el('tr', { className: first ? 'first' : '', title: 'Transaction ' + c.tx }, el('td', { textContent: local(new Date(c.at)).replace('T', ' ') }), el('td', { textContent: c.by || '-' }), ...($('table').value ? [] : [el('td', { textContent: c.table || '-' })]), el('td', { className: c.op, textContent: NAMES[c.op] || c.op }), el('td', { textContent: id || '-' }), v);
+  return el('tr', { className: first ? 'first' : '', title: 'Transaction ' + c.tx }, tick(c, i), el('td', { textContent: local(new Date(c.at)).replace('T', ' ') }), el('td', { textContent: c.by || '-' }), ...($('table').value ? [] : [el('td', { textContent: c.table || '-' })]), el('td', { className: c.op, textContent: NAMES[c.op] || c.op }), el('td', { textContent: id || '-' }), v);
 };
 const draw = () => {
-  $('heads').replaceChildren(...['Time', 'By', ...($('table').value ? [] : ['Table']), 'Change', 'Row', 'Values'].map((h) => el('th', { textContent: h })));
-  $('rows').replaceChildren(...list.map((c, i) => row(c, i > 0 && list[i - 1].tx !== c.tx)));
-  $('grid').hidden = !list.length; $('more').hidden = !next || running;
+  const every = el('input', { type: 'checkbox', id: 'everything', ariaLabel: 'Select every change in this list', title: 'Select every change in this list' });
+  every.onclick = () => { picked = new Set(every.checked ? list.filter((c) => c.can).map((c) => c.id) : []); list.forEach((c, i) => { $('rows').children[i].querySelector('input').checked = picked.has(c.id); }); picks(); };
+  $('heads').replaceChildren(el('th', { className: 'k' }, every), ...['Time', 'By', ...($('table').value ? [] : ['Table']), 'Change', 'Row', 'Values'].map((h) => el('th', { textContent: h })));
+  $('rows').replaceChildren(...list.map((c, i) => row(c, i > 0 && list[i - 1].tx !== c.tx, i)));
+  picks();
+  $('grid').hidden = !list.length; $('more').hidden = !next || running; $('all').hidden = $('more').hidden || list.length >= 10000;
   const filtered = range && (range.find || range.op || range.changed);
   $('count').textContent = !range ? '' : (list.length ? list.length + (next ? ' or more' : '') + ' change(s)' : 'No changes were found') + (filtered ? ' that fit the filters' : '') + (list.length ? ', oldest first. A blue line separates transactions.' : next ? ' so far. Press Show more to go on.' : '. Try a longer time' + (filtered ? (range.changed && range.find ? ', untick "Only when it changed",' : '') + ' or clear the filters.' : '.'));
 };
-const busy = (on) => { running = on; $('stop').hidden = !on || DATA.pg; if (on) { $('error').hidden = true; $('more').hidden = true; $('count').textContent = 'Reading…'; } };
+const busy = (on) => { running = on; $('stop').hidden = !on || DATA.pg; if (on) { $('error').hidden = true; $('more').hidden = $('all').hidden = true; $('count').textContent = 'Reading…'; } };
 const problem = (text) => { $('error').textContent = text; $('error').hidden = false; };
 const search = (more) => {
   if (!ready || (more && running)) return;
@@ -273,13 +357,13 @@ const search = (more) => {
     const from = minutes ? now - minutes * 60000 : new Date($('from').value).getTime(), to = minutes ? now + 1000 : new Date($('to').value).getTime() + 999;
     if (!(from <= to)) return problem('Choose a start and an end, with the start first.');
     range = { from, to, op: $('op').value, find: $('find').value.trim(), column: $('column').value, changed: !$('changedBox').hidden && $('changed').checked, exact: $('exact').checked };
-    list = []; next = undefined; $('rows').replaceChildren(); $('grid').hidden = true; $('notes').replaceChildren();
+    list = []; picked = new Set(); last = -1; loadAll = false; picks(); next = undefined; $('rows').replaceChildren(); $('grid').hidden = true; $('notes').replaceChildren();
     $('clear').hidden = !range.op && !range.find && !range.column && !range.exact;
   }
   busy(true);
-  vscode.postMessage({ type: 'search', id: ++id, ...range, next: more ? next : undefined });
+  vscode.postMessage({ type: 'search', id: ++id, ...range, next: more ? next : undefined, all: loadAll });
 };
-const choose = (table) => { ready = false; id++; list = []; next = range = undefined; draw(); $('notes').replaceChildren(); busy(true); $('stop').hidden = true; vscode.postMessage({ type: 'choose', database: $('db').value, table }); };
+const choose = (table) => { ready = false; id++; list = []; picked = new Set(); loadAll = false; next = range = undefined; draw(); $('notes').replaceChildren(); busy(true); $('stop').hidden = true; vscode.postMessage({ type: 'choose', database: $('db').value, table }); };
 $('db').onchange = () => choose('');
 $('table').onchange = () => choose($('table').value);
 $('time').onchange = () => {
@@ -297,16 +381,44 @@ $('changed').onchange = () => search(false);
 $('exact').onchange = () => { if ($('find').value.trim()) search(false); };
 $('clear').onclick = () => { $('op').value = $('column').value = $('find').value = ''; $('exact').checked = false; box(); search(false); $('find').focus(); };
 $('form').onsubmit = (e) => { e.preventDefault(); search(false); };
-$('more').onclick = () => search(true);
-$('stop').onclick = () => vscode.postMessage({ type: 'stop' });
+$('more').onclick = () => { loadAll = false; search(true); };
+$('all').onclick = () => { loadAll = true; search(true); };
+$('none').onclick = () => { picked = new Set(); draw(); };
+const still = (on) => { planning = on; for (const b of ['run', 'toScript', 'overwrite']) $(b).disabled = on; };
+const plan = () => { still(true); $('undoError').hidden = true; $('undoBody').hidden = true; $('undoText').textContent = 'Comparing with the rows as they are now…'; vscode.postMessage({ type: 'plan', ids: [...picked], overwrite: !!$('overwrite').value }); };
+$('plan').onclick = () => { $('overwrite').value = ''; $('undoTitle').textContent = 'Undo ' + picked.size + ' change(s)'; $('undo').showModal(); plan(); };
+$('overwrite').onchange = plan;
+$('run').onclick = () => { still(true); $('undoError').hidden = true; vscode.postMessage({ type: 'undo' }); };
+$('toScript').onclick = () => { $('undo').close(); vscode.postMessage({ type: 'script' }); };
+$('close').onclick = () => $('undo').close();
+const plain = (v) => v === null ? el('span', { className: 'null', textContent: 'NULL' }) : v === '' ? "''" : v;
+const DOES = { insert: 'comes back', update: 'gets its old values', delete: 'is deleted' };
+const keyText = (k) => Object.entries(k).map(([n, v]) => n + ' = ' + v).join(', ');
+const planned = (m) => {
+  $('undoBody').hidden = false; $('steps').hidden = !m.total;
+  $('undoText').textContent = !m.total ? 'Nothing is left to undo.' : m.total + ' row(s) will change.' + (m.total > m.steps.length ? ' The first ' + m.steps.length + ' are shown.' : '') + (m.readOnly ? ' This connection is read-only, so it can only be opened as a script.' : '');
+  $('stepRows').replaceChildren(...m.steps.map((s) => el('tr', {}, el('td', { textContent: s.table }), el('td', { textContent: keyText(s.key) }), el('td', { className: s.kind, textContent: DOES[s.kind] }),
+    el('td', { className: 'v' }, el('div', {}, ...s.values.map((v) => el('div', {}, el('b', { textContent: v.name + ': ' }), ...(s.kind === 'update' ? [el('span', { className: 'old' }, plain(v.from)), ' → ', el('span', { className: 'new' }, plain(v.to))] : [plain(s.kind === 'insert' ? v.to : v.from)]))),
+      ...(s.kept.length ? [el('div', { className: 'note', textContent: 'Changed later, stays: ' + s.kept.join(', ') })] : []), ...(s.missing.length ? [el('div', { className: 'note', textContent: 'Was not recorded, gets its default: ' + s.missing.join(', ') })] : []))))));
+  $('skippedBox').hidden = !m.skippedTotal; $('skippedBox').open = m.skippedTotal > 0 && m.skippedTotal < 6; $('skippedText').textContent = m.skippedTotal + ' change(s) are left out';
+  $('skipped').replaceChildren(...m.skipped.map((s) => el('li', {}, s.table + ' ' + keyText(s.key) + ': ' + s.why)), ...(m.skippedTotal > m.skipped.length ? [el('li', { textContent: '…' })] : []));
+  $('sqlBox').hidden = !m.total; $('undoSql').textContent = m.sql;
+  still(false); $('run').disabled = !m.total || m.readOnly; $('toScript').disabled = !m.total;
+};
+$('stop').onclick = () => { loadAll = false; vscode.postMessage({ type: 'stop' }); };
 for (const k of ['on', 'off', 'clean']) $(k).onclick = () => vscode.postMessage({ type: k });
 const options = (list, value) => list.map(([v, text]) => el('option', { value: v, textContent: text, selected: v === value }));
 window.addEventListener('message', (e) => {
   const m = e.data;
   if (m.id !== undefined && m.id !== id) return; // an answer to an earlier search
+  if (m.type === 'plan') return planned(m);
+  if (m.type === 'planError') { $('undoError').textContent = m.text; $('undoError').hidden = false; if ($('undoBody').hidden) $('undoText').textContent = ''; return; }
+  // the question was answered with no, or it failed: the list can be used again
+  if (m.type === 'ready') { if (planning && !$('undoBody').hidden) still(false); else if (planning) { planning = false; $('overwrite').disabled = false; } return; }
+  if (m.type === 'undone') { still(false); $('undo').close(); search(false); $('notes').append(el('li', { textContent: m.text })); return; }
   if (m.type === 'progress' && running) $('count').textContent = m.text;
-  if (m.type === 'error') { busy(false); draw(); problem(m.text); }
-  if (m.type === 'changes') { const old = new Set([...$('notes').children].map((x) => x.textContent)); $('notes').append(...m.notes.filter((n) => !old.has(n)).map((n) => el('li', { textContent: n }))); next = m.next; list.push(...m.changes); busy(false); draw(); }
+  if (m.type === 'error') { loadAll = false; busy(false); draw(); problem(m.text); }
+  if (m.type === 'changes') { const old = new Set([...$('notes').children].map((x) => x.textContent)); $('notes').append(...m.notes.filter((n) => !old.has(n)).map((n) => el('li', { textContent: n }))); next = m.next; list.push(...m.changes); busy(false); if (loadAll && next && list.length < 10000) { search(true); $('count').textContent = list.length + ' change(s) read…'; return; } loadAll = false; draw(); }
   if (m.type === 'lists') {
     $('db').replaceChildren(...options(m.databases.map((d) => [d, d]), m.database));
     $('table').replaceChildren(...options([['', DATA.pg ? 'All recorded tables' : 'All tables'], ...m.tables.map((t) => [t.value, t.text + (t.on ? ' (recording)' : '')])], m.table));

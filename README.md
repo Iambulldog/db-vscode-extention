@@ -20,7 +20,7 @@ Changing the **Server Type** tab in the connect form switches the default port a
 
 ## Features
 
-- **Sidebar tree:** Connection → Database → Table/Collection → Column. Primary-key columns show a key icon. PostgreSQL shows Databases → Schemas → Tables, Views, Functions and more; Redis keys are grouped by `:`.
+- **Sidebar tree:** Connection → Database → Table/Collection → Column. Each kind of database has its own icon: green means connected, red means production. Primary-key columns show a key icon. PostgreSQL shows Databases → Schemas → Tables, Views, Functions and more; Redis keys are grouped by `:`.
 - **Find databases…** in the connect form lists the databases that run on your SSH server, or on the machine of the VS Code window (the remote one in a Remote-SSH window): Docker containers, and programs with an open port. Without administrator rights the type can be a guess from the port number. For a container, the address is looked up each time you connect, so it still works after the container got a new IP. A published port is not needed on Linux. Your user must be allowed to use `docker`.
 - **Folders:** **New Folder** above the sidebar makes a folder for connections. Drag a connection into it, or right-click and choose **Move to Folder…**. Drop it on the empty part of the sidebar to take it out. Deleting a folder keeps its connections.
 - **Connect form:** Name, Folder, Server Type, Host, Port, Username, Password, Database, Socket Path, Timeout, SSL, and an optional SSH tunnel. **Test Connection** checks the settings before you save.
@@ -35,6 +35,9 @@ Changing the **Server Type** tab in the connect form switches the default port a
 - **History of changes, binary log and WAL:** see [History of changes](#history-of-changes).
 - **Status bar:** **DB Connect** at the bottom of the window opens the sidebar.
 - **Stop a query:** press the ⏹ button of the editor, **Stop** above a table, or **Cancel** in the notification that appears after a moment. With Redis the connection is closed and opened again.
+- **Search in the sidebar:** every list in the tree begins with a search row: **Search connections…** at the top, **Search databases…** in a connection and **Search tables…** in a database (in PostgreSQL, in the Tables folder of a schema). Click it and type: that list shows what fits from the first letter on, with names that begin with it at the top. **Enter** opens the first one. The list stays filtered after the box closes, until you press **✕** on its row.
+- **Find anything** (🔍 at the top, or Cmd/Ctrl+F in the sidebar): one box for connections, databases and tables together; add a second word to narrow it down, such as `orders shop`. Databases and tables are found in connections that are connected (in PostgreSQL, tables of the first 20 databases). Redis keys have their own search in the key browser.
+- **Column widths:** drag the edge of a column title in any table; a double-click fits it to its values.
 - **Query history and saved queries:** **DB Connect: Query History** lists what you ran, and **Save Query…** keeps a query under a name. A chosen query is opened, not run. Queries that look like they hold a password are never kept. Set `dbConnect.queryHistorySize` to 0 to turn the history off.
 - **Database choice before running:** if a query file has no database selected, the extension asks you to pick one first.
 - **Database changes inside a script:** a `USE other_db` (MySQL/MariaDB, SQL Server) or `SELECT n` (Redis) line changes the database for the rest of that run only. The next run starts from the database the window was opened with.
@@ -75,6 +78,15 @@ Right-click a connection, a database or a table and choose **History of Changes*
 - Choose the **Database**, the **Table** (or all tables) and the **Time** at the top. The list changes at once.
 - To find something, type it under **Value** and press **Enter**, for example an id or a name. The whole time you chose is searched, not only what is on the screen, and what was found is marked. **Change** shows only added, edited or deleted rows, and **Whole value** finds `5` but not `15`. **Clear filters** shows everything again.
 - To follow one column, choose it under **Column**. You then see only the edits that gave it another value. Type a **Value** too to find edits from or to that value. Untick **Only when it changed** to find every change of rows that hold the value in that column, for example all changes of `id` 5.
+
+**Undo wrong changes:** tick them in the list (Shift+click ticks a range, the box at the top ticks all, **Load all** loads up to 10,000) and press **Undo…**.
+
+- Deleted rows come back, edited rows get their old values, and added rows are deleted. Nothing happens before you have seen every row and confirmed it. **Open as script** puts the SQL in an editor instead.
+- The rows are compared with what is in the table now. A value that was changed again later stays, unless you choose **Overwrite it**. Changes that cannot be undone are listed with the reason.
+- Everything is saved or nothing. If a row changes between the list and your confirmation, nothing is done and you get a new list.
+- The table needs a primary key, and on MySQL and MariaDB the InnoDB engine. `TRUNCATE`, `DROP` and changes made before a table was altered cannot be undone here.
+- MySQL and MariaDB do not write rows to the log that a foreign key deleted or changed by itself (`ON DELETE CASCADE`), so these do not come back. PostgreSQL records them if their table is recorded too.
+- Columns that you left out in PostgreSQL get their default value when a deleted row comes back. Triggers of the table run as for any other change.
 
 **MySQL and MariaDB** read it from the binary log of the server. Nothing is installed.
 

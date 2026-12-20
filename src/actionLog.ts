@@ -1,5 +1,6 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
+import { WIDTHS_CSS, WIDTHS_JS } from './columnWidths';
 import { maskSecrets } from './mask';
 
 export interface LogEntry {
@@ -87,7 +88,7 @@ function html(nonce: string) {
   .tools { display: flex; gap: 8px; padding: 3px 8px; align-items: center; border-bottom: 1px solid var(--vscode-panel-border); }
   button { background: none; border: 1px solid var(--vscode-panel-border); color: var(--vscode-foreground); border-radius: 3px; cursor: pointer; padding: 1px 8px; }
   button:hover { background: var(--vscode-toolbar-hoverBackground); }
-  .empty { padding: 10px 12px; opacity: .6; }
+  .empty { padding: 10px 12px; opacity: .6; }${WIDTHS_CSS}
 </style></head><body>
 <div class="tools"><button id="toggle" title="Expand or collapse every row">Expand all</button><button id="clear">Clear</button><span id="count" style="opacity:.6"></span></div>
 <table><thead><tr><th class="time">Time</th><th class="act">Action</th><th>Response</th><th class="dur">Duration</th></tr></thead><tbody id="rows"></tbody></table>
@@ -119,5 +120,6 @@ function html(nonce: string) {
   };
   document.getElementById('clear').onclick = () => vscode.postMessage({ type: 'clear' });
   vscode.postMessage({ type: 'ready' });
+${WIDTHS_JS}
 </script></body></html>`;
 }

@@ -11,7 +11,7 @@ import { withoutChecksum } from './binlogEvents';
 import { ReadLog } from './binlogRead';
 import { SqlExpr } from './cellTools';
 import { MysqlTransfer, PgTransfer, Transfer } from './transfer';
-import { BatchError, EditInfo, RowUpdate, sequential, transact, withDeadline } from './batch';
+import { BatchError, EditInfo, RowUpdate, refused, sequential, transact, withDeadline } from './batch';
 import { readOnlyDriver } from './guard';
 import { displayName, splitName } from './names';
 import { tableName } from './pgTree';
@@ -36,6 +36,13 @@ export interface QueryOptions {
   /** the statement only reads a table for the table view, so do not wait long for locks */
   preview?: boolean;
   run?: Run;
+}
+
+/** Work in one transaction on its own connection. */
+export interface Session {
+  rows(sql: string): Promise<Record<string, unknown>[]>;
+  /** statements that change rows, sent together; answers how many rows each one matched */
+  run(sql: string[]): Promise<number[]>;
 }
 
 export interface Driver {
@@ -76,6 +83,8 @@ export interface Driver {
   transfer?(database: string): Promise<Transfer>;
   /** delete the rows with these keys: all of them or none */
   deleteRows?(database: string, table: string, keys: Record<string, unknown>[]): Promise<void>;
+  /** MySQL, MariaDB, PostgreSQL: do `work` in one transaction, which is kept only with `commit` and when `work` succeeds */
+  session?<T>(database: string, commit: boolean, work: (s: Session) => Promise<T>): Promise<T>;
   /** change the structure with one statement, on its own connection (ALTER commits whatever is open on the connection it runs on) */
   runDdl?(database: string, sql: string): Promise<void>;
   /** MySQL and MariaDB: read the binary log, on its own connection */
@@ -84,6 +93,28 @@ export interface Driver {
   redisSession?(database: string): Promise<RedisSession>;
   /** MongoDB only: the database itself, for the document browser */
   mongoDb?(database: string): Promise<Db>;
+}
+
+/** one answer inside a session; a line that went silent must not keep rows locked for ever */
+const WORK_MS = 120_000;
+
+async function inTransaction<T>(commit: boolean, query: (sql: string) => Promise<unknown>, work: () => Promise<T>): Promise<T> {
+  await withDeadline(WORK_MS, query('START TRANSACTION'));
+  let r: T;
+  try {
+    r = await work();
+  } catch (e) {
+    await withDeadline(5000, query('ROLLBACK')).catch(() => undefined);
+    throw e;
+  }
+  if (!commit) await withDeadline(5000, query('ROLLBACK')).catch(() => undefined);
+  else {
+    await withDeadline(WORK_MS, query('COMMIT')).catch((e) => {
+      if (refused(e)) throw e;
+      throw new BatchError('The connection was lost at the end, so it is not known whether the rows were changed. Search again before you repeat it.', [], true);
+    });
+  }
+  return r;
 }
 
 class MysqlDriver implements Driver {
@@ -105,7 +136,7 @@ class MysqlDriver implements Driver {
     this.conn = await this.create();
   }
   /** a new connection; the main one and the separate one used for saving from the table are both made here */
-  private async create(): Promise<mysql.Connection> {
+  private async create(many = false): Promise<mysql.Connection> {
     const verify = verifyCert(this.cfg);
     const named = this.cfg.tlsServerName; // set when going through a tunnel: the certificate belongs to this name
     // mysql2 skips the name check for an IP address (or checks "localhost"); a trailing dot makes it check the IP against the certificate
@@ -122,7 +153,7 @@ class MysqlDriver implements Driver {
       connectTimeout: (this.cfg.connectTimeout ?? 10) * 1000,
       keepAliveInitialDelay: 30_000,
       ssl: this.cfg.ssl ? ({ rejectUnauthorized: verify, verifyIdentity: verify } as never) : undefined,
-      multipleStatements: false,
+      multipleStatements: many,
       // password exchange without TLS is only allowed to this computer
       allowPublicKeyRetrieval: !this.cfg.ssl && (isLoopback(this.cfg.host) || !!this.cfg.tlsServerName || !!this.cfg.container),
       // count rows that matched, so a same-value update is not mistaken for a missing row
@@ -276,6 +307,24 @@ class MysqlDriver implements Driver {
       await w.query("SET SESSION lock_wait_timeout = 10, SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
       await w.query(`USE ${this.quoteIdent(db)}`);
       await w.query(sql); // no time limit: rebuilding a large table can take long
+    } finally {
+      await withDeadline(3000, w.end()).catch(() => w.destroy());
+    }
+  }
+  async session<T>(db: string, commit: boolean, work: (s: Session) => Promise<T>): Promise<T> {
+    const w = await this.create(true);
+    try {
+      // values are written as they were recorded: text with backslash escapes, moments in UTC, also dates of zeros and an automatic number 0
+      await w.query(`SET SESSION innodb_lock_wait_timeout = 10, SESSION lock_wait_timeout = 10, SESSION time_zone = '+00:00',
+        SESSION sql_mode = CONCAT(REPLACE(REPLACE(REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', ''), 'NO_ZERO_IN_DATE', ''), 'NO_ZERO_DATE', ''), ',NO_AUTO_VALUE_ON_ZERO')`);
+      await w.query(`USE ${this.quoteIdent(db)}`);
+      return await inTransaction(commit, (sql) => w.query(sql), () => work({
+        rows: async (sql) => (await withDeadline(WORK_MS, w.query<mysql.RowDataPacket[]>(sql)))[0],
+        run: async (list) => {
+          const [r] = await withDeadline(WORK_MS, w.query(list.join('\n')));
+          return (Array.isArray(r) ? r : [r]).map((x) => (x as mysql.ResultSetHeader).affectedRows);
+        },
+      }));
     } finally {
       await withDeadline(3000, w.end()).catch(() => w.destroy());
     }
@@ -558,6 +607,22 @@ class PostgresDriver implements Driver {
     } finally {
       // an open transaction ends with the connection
       await w.end().catch(() => undefined);
+    }
+  }
+  async session<T>(db: string, commit: boolean, work: (s: Session) => Promise<T>): Promise<T> {
+    const w = await this.make(db);
+    try {
+      await w.query("SET lock_timeout = '10s'; SET DateStyle = 'ISO, YMD'; SET IntervalStyle = 'postgres'; SET extra_float_digits = 3; SET bytea_output = 'hex'; SET standard_conforming_strings = on");
+      return await inTransaction(commit, (sql) => w.query(sql), () => work({
+        rows: async (sql) => (await withDeadline(WORK_MS, w.query(sql))).rows,
+        run: async (list) => {
+          const r = (await withDeadline(WORK_MS, w.query(list.join('\n')))) as unknown as { rowCount: number | null } | { rowCount: number | null }[];
+          return (Array.isArray(r) ? r : [r]).map((x) => x.rowCount ?? 0);
+        },
+      }));
+    } finally {
+      // an open transaction ends with the connection
+      await withDeadline(3000, w.end()).catch(() => (w as unknown as { connection: { stream: net.Socket } }).connection.stream.destroy());
     }
   }
   async transfer(db: string): Promise<Transfer> {

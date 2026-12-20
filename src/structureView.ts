@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { actionLog } from './actionLog';
+import { WIDTHS_CSS, WIDTHS_JS } from './columnWidths';
 import type { Driver } from './drivers';
 import { loadTab, tabsFor } from './inspect';
 import { LoadedTable, buildAlter, ident, parseTable, readModel, str as myStrLiteral } from './tableModel';
@@ -272,7 +273,7 @@ export function page(title: string, body: string, script: string, data: unknown,
   const nonce = crypto.randomBytes(16).toString('hex');
   return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>${title}</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
-<style>${CSS}${production ? PRODUCTION_CSS : ''}</style></head><body>${body}
+<style>${CSS}${WIDTHS_CSS}${production ? PRODUCTION_CSS : ''}</style></head><body>${body}
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const DATA = ${json(data)};
@@ -287,6 +288,7 @@ const fillCharsets = (cs, co, sets, csNow, coNow, empty) => {
   co.value = coNow;
 };
 ${script}
+${WIDTHS_JS}
 </script></body></html>`;
 }
 

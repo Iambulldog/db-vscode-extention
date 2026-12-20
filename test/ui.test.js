@@ -14,7 +14,7 @@ Object.assign(vscode.commands, {
 });
 Object.assign(vscode, { StatusBarAlignment: { Left: 1 } });
 Object.assign(vscode.window, {
-  createTreeView: () => ({ dispose() {} }),
+  createTreeView: () => ({ dispose() {}, onDidExpandElement: () => ({ dispose() {} }), onDidCollapseElement: () => ({ dispose() {} }) }),
   createStatusBarItem: () => (ui.status = { show() {}, hide() {}, dispose() {} }),
   registerWebviewViewProvider: () => ({ dispose() {} }),
   onDidChangeActiveTextEditor: () => ({ dispose() {} }),

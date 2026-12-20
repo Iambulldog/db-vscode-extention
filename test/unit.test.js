@@ -59,7 +59,7 @@ const {ConnectionStore}=require(R+'connectionStore.js'),{DbTreeProvider}=require
 const g=new Map(),sec=new Map();const s=new ConnectionStore({globalState:{get:(k,d)=>g.has(k)?JSON.parse(g.get(k)):d,update:async(k,v)=>g.set(k,JSON.stringify(v))},secrets:{get:async k=>sec.get(k),store:async(k,v)=>sec.set(k,v),delete:async k=>sec.delete(k)}});
 const t=new DbTreeProvider(s,{});const c=(id,group)=>({id,name:id.toUpperCase(),type:'mysql',host:'h',port:1,username:'u',group,password:'pw'+id,ssh:{enabled:true,password:'ssh'+id}});
 for(const [i,gr] of [['a'],['b'],['c','Old'],['d']])await s.save(c(i,gr));
-const show=async()=>{const out=[];for(const n of await t.getChildren()){out.push(n.kind==='group'?`[${n.label}:${(await t.getChildren(n)).map(x=>x.label||'-').join('')}]`:n.label);t.getTreeItem(n)}return out.join(' ')};
+const show=async()=>{const out=[];for(const n of (await t.getChildren()).filter(x=>x.kind!=='search')){out.push(n.kind==='group'?`[${n.label}:${(await t.getChildren(n)).map(x=>x.label||'-').join('')}]`:n.label);t.getTreeItem(n)}return out.join(' ')};
 assert.equal(await show(),'[Old:C] A B D');await s.addFolder('งาน');assert.equal(await show(),'[Old:C] [งาน:-] A B D');
 const drop=async(ids,target)=>{const m=new Map();t.handleDrag(ids.map(i=>({kind:'connection',connectionId:i})),m);await t.handleDrop(target,m)};
 await drop(['a'],{kind:'group',group:'งาน'});assert.equal(await show(),'[Old:C] [งาน:A] B D');
@@ -204,4 +204,41 @@ test('a dump program that knows how to ask for the position', () => {
   for (const [server, fits] of [['8.0.46', 'old m57 maria'], ['5.7.44-log', 'old m57 maria'], ['11.4.2-MariaDB', 'old m57 maria'], ['8.4.6', 'new'], ['9.5.0', 'new'], ['8.3.0', 'old m57 maria new']]) {
     assert.deepEqual(Object.keys(d).filter((k) => can(server, d[k])).sort(), fits.split(' ').sort(), server);
   }
+});
+
+test('icons: the font is up to date, and every database has one', () => {
+  const fs = require('fs'), path = require('path');
+  const { ICONS, build } = require('../tools/icon-font');
+  const root = path.join(__dirname, '..'), icons = require('../package.json').contributes.icons;
+  assert(build().equals(fs.readFileSync(path.join(root, 'media', 'icons.woff'))), 'run: node tools/icon-font.js');
+  assert.deepEqual(Object.entries(icons).map(([k, v]) => [k, parseInt(v.default.fontCharacter.slice(1), 16)]), Object.entries(ICONS).map(([k, v]) => [`dbconnect-${k}`, v.code]));
+  for (const type of Object.keys(require('./helper').load('types').TYPE_LABELS)) assert(icons[`dbconnect-${type}`], type);
+});
+
+test('search in the sidebar: names that begin with the text come first', () => {
+  const { rank } = require('./helper').load('treeSearch');
+  const list = [['ledger', 'shop'], ['my_order', 'shop'], ['reorder', 'shop'], ['orders', 'shop'], ['order_items', 'old'], ['โชค', 'MySQL'], ['shop', 'database · o1']].map(([label, description]) => ({ label, description }));
+  const r = (t) => rank(list, t).map((x) => x.label);
+  assert.deepEqual(r('o'), ['order_items', 'orders', 'my_order', 'reorder', 'shop']);
+  assert.deepEqual(r('ORDER'), ['order_items', 'orders', 'my_order', 'reorder']);
+  assert.deepEqual(r('orders shop'), ['orders']);
+  assert.deepEqual(r('โ'), ['โชค']);
+  assert.deepEqual(r('old'), ['order_items']);
+  assert.deepEqual([r('zz'), r(' ').length], [[], 7]);
+});
+
+test('search row for connections', async () => {
+  const { DbTreeProvider } = require('./helper').load('treeProvider');
+  const all = [['a', 'alpha'], ['b', 'beta', 'Old'], ['c', 'gamma']].map(([id, name, group]) => ({ id, name, group, type: 'mysql', host: 'h', port: 1, username: 'u' }));
+  const t = new DbTreeProvider({ onDidChange() {}, get: (i) => all.find((c) => c.id === i), list: () => all, folders: () => ['Old', 'Empty'] }, {});
+  const names = async (n) => (await t.getChildren(n)).map((x) => x.label || x.detail);
+  assert.deepEqual(await names(), ['Search connections…', 'Old', 'Empty', 'alpha', 'gamma']);
+  t.setFilter('', 'b');
+  const [row, group] = await t.getChildren();
+  assert.deepEqual([row.label, row.detail, await names(group), t.best('').label], ['b', '1 of 3 connections', ['beta'], 'beta']);
+  assert.equal((await names()).length, 2);
+  t.setFilter('', 'zz');
+  assert.deepEqual([await names(), t.best('')], [['zz', 'Nothing was found'], undefined]);
+  t.setFilter('', '');
+  assert.equal((await names()).length, 5);
 });

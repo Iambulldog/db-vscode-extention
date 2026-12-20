@@ -42,7 +42,7 @@ const wrong = (i: number, n: number) =>
   `Row ${i + 1}: expected to match exactly 1 row but ${n} matched. It may have been changed or deleted by someone else.`;
 
 /** True when the server itself answered with an error. Anything else (timeout, lost connection) leaves the result unknown. */
-function refused(e: unknown): boolean {
+export function refused(e: unknown): boolean {
   const x = e as { severity?: string; code?: string; sqlState?: string; fatal?: boolean; number?: number; message?: string; originalError?: { number?: number } };
   if (x.severity) return !/^(08|57P)/.test(x.code ?? ''); // PostgreSQL
   if (x.sqlState) return !x.fatal; // MySQL

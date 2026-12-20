@@ -2,6 +2,18 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-12-20
+
+### Added
+- **Undo changes of rows** in History of Changes: tick the changes and press **Undo…**. Deleted rows come back, edited rows get their old values and added rows are deleted. You see every row and the SQL first, and can open it as a script instead. MySQL, MariaDB and PostgreSQL.
+- **Load all** in History of Changes loads up to 10,000 changes at once.
+- **Search in the sidebar:** a search row in the tree at each level (connections, databases of a connection, tables of a database) that filters the rows below it, and 🔍 or Cmd/Ctrl+F to find any connection, database or table by its name.
+- **Column widths:** drag the edge of a column title in any table. A double-click fits the column to its values.
+
+### Changed
+- **The sidebar shows an icon for each kind of database**, such as an elephant for PostgreSQL and a dolphin for MySQL. Green still means connected and red production.
+- **The status bar** shows only the mark of DB Connect.
+
 ## [0.9.1] - 2026-12-20
 
 ### Changed

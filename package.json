@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: browse, query and edit MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with SSH tunnel and an Action Output log",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "publisher": "iambulldog",
   "license": "MIT",
   "engines": {
@@ -208,6 +208,24 @@
         "command": "dbConnect.history",
         "title": "History of Changes",
         "icon": "$(history)"
+      },
+      {
+        "command": "dbConnect.search",
+        "title": "Search Connections, Databases and Tables",
+        "category": "DB Connect",
+        "icon": "$(search)"
+      },
+      {
+        "command": "dbConnect.filterRows",
+        "title": "Search These Rows",
+        "category": "DB Connect",
+        "icon": "$(search)"
+      },
+      {
+        "command": "dbConnect.clearFilter",
+        "title": "Clear the Search",
+        "category": "DB Connect",
+        "icon": "$(close)"
       }
     ],
     "languages": [
@@ -236,24 +254,35 @@
         "key": "ctrl+enter",
         "mac": "cmd+enter",
         "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis"
+      },
+      {
+        "command": "dbConnect.search",
+        "key": "ctrl+f",
+        "mac": "cmd+f",
+        "when": "focusedView == dbConnect.connections"
       }
     ],
     "menus": {
       "view/title": [
         {
-          "command": "dbConnect.addConnection",
+          "command": "dbConnect.search",
           "when": "view == dbConnect.connections",
           "group": "navigation@1"
         },
         {
-          "command": "dbConnect.newFolder",
+          "command": "dbConnect.addConnection",
           "when": "view == dbConnect.connections",
           "group": "navigation@2"
         },
         {
-          "command": "dbConnect.refreshAll",
+          "command": "dbConnect.newFolder",
           "when": "view == dbConnect.connections",
           "group": "navigation@3"
+        },
+        {
+          "command": "dbConnect.refreshAll",
+          "when": "view == dbConnect.connections",
+          "group": "navigation@4"
         },
         {
           "command": "dbConnect.clearActionOutput",
@@ -263,12 +292,12 @@
         {
           "command": "dbConnect.queryHistory",
           "when": "view == dbConnect.connections",
-          "group": "navigation@4"
+          "group": "navigation@5"
         },
         {
           "command": "dbConnect.savedQueries",
           "when": "view == dbConnect.connections",
-          "group": "navigation@5"
+          "group": "navigation@6"
         }
       ],
       "view/item/context": [
@@ -406,6 +435,11 @@
           "command": "dbConnect.history",
           "when": "viewItem == table || viewItem == database || viewItem == connection",
           "group": "5_history"
+        },
+        {
+          "command": "dbConnect.clearFilter",
+          "when": "view == dbConnect.connections && viewItem == searching",
+          "group": "inline@1"
         }
       ],
       "editor/title": [
@@ -531,6 +565,14 @@
         {
           "command": "dbConnect.history",
           "when": "false"
+        },
+        {
+          "command": "dbConnect.filterRows",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.clearFilter",
+          "when": "false"
         }
       ]
     },
@@ -557,6 +599,64 @@
           "maximum": 1000,
           "default": 200,
           "description": "Queries kept in the history (0 turns it off). Queries that look like they hold a password are never kept."
+        }
+      }
+    },
+    "icons": {
+      "dbconnect-logo": {
+        "description": "DB Connect",
+        "default": {
+          "fontPath": "media/icons.woff",
+          "fontCharacter": "\\E000"
+        }
+      },
+      "dbconnect-mysql": {
+        "description": "MySQL",
+        "default": {
+          "fontPath": "media/icons.woff",
+          "fontCharacter": "\\E001"
+        }
+      },
+      "dbconnect-mariadb": {
+        "description": "MariaDB",
+        "default": {
+          "fontPath": "media/icons.woff",
+          "fontCharacter": "\\E002"
+        }
+      },
+      "dbconnect-postgres": {
+        "description": "PostgreSQL",
+        "default": {
+          "fontPath": "media/icons.woff",
+          "fontCharacter": "\\E003"
+        }
+      },
+      "dbconnect-mongodb": {
+        "description": "MongoDB",
+        "default": {
+          "fontPath": "media/icons.woff",
+          "fontCharacter": "\\E004"
+        }
+      },
+      "dbconnect-redis": {
+        "description": "Redis",
+        "default": {
+          "fontPath": "media/icons.woff",
+          "fontCharacter": "\\E005"
+        }
+      },
+      "dbconnect-sqlserver": {
+        "description": "SQL Server",
+        "default": {
+          "fontPath": "media/icons.woff",
+          "fontCharacter": "\\E006"
+        }
+      },
+      "dbconnect-oracle": {
+        "description": "Oracle",
+        "default": {
+          "fontPath": "media/icons.woff",
+          "fontCharacter": "\\E007"
         }
       }
     }
