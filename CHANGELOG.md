@@ -14,6 +14,9 @@ All notable changes to DB Connect are listed here. Versions follow [Semantic Ver
 - **The sidebar shows an icon for each kind of database**, such as an elephant for PostgreSQL and a dolphin for MySQL. Green still means connected and red production.
 - **The status bar** shows only the mark of DB Connect.
 
+### Fixed
+- **Sessions and Running Queries** on SQL Server could fail with "datediff function resulted in an overflow" when another session had just connected.
+
 ## [0.9.1] - 2026-12-20
 
 ### Changed

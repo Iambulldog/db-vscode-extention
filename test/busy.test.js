@@ -95,6 +95,23 @@ for (const type of ['mysql', 'mariadb', 'postgres', 'sqlserver']) {
       assert.equal(await within(8000, again, 'released'), 'ran');
       await until(async () => !(await list()).some((p) => p.id === holder.id && p.session === holder.session), 'the session is gone');
     });
+    if (type === 'sqlserver') await t.test('the list works while others log in', async () => {
+      // a session that has run nothing yet has times in the year 1900
+      let stop = false;
+      const others = [...Array(6)].map(async () => {
+        while (!stop) {
+          const c = createDriver(cfg);
+          await c.connect();
+          await c.close();
+        }
+      });
+      try {
+        for (const end = Date.now() + 1500; Date.now() < end;) await list();
+      } finally {
+        stop = true;
+        await Promise.all(others);
+      }
+    });
     if (my) await t.test('an ALTER waits for an open transaction', async () => {
       const a = createDriver(cfg);
       await a.connect();

@@ -60,10 +60,11 @@ const PG = `SELECT pid, usename, COALESCE(client_addr::text, 'local') AS addr, a
    backend_start::text AS born, query_start::text AS began
    FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()`;
 
+// 1900-01-01 stands for "not yet", and the seconds since then do not fit in a number of SQL Server
 const MS = `SELECT s.session_id AS id, s.login_name AS usr, s.host_name AS host, s.program_name AS app, DB_NAME(s.database_id) AS db,
    COALESCE(r.status, s.status) AS st, r.command AS cmd, r.wait_type AS wt, r.blocking_session_id AS b,
-   CASE WHEN r.session_id IS NULL THEN DATEDIFF(SECOND, s.last_request_end_time, GETDATE()) ELSE r.total_elapsed_time / 1000 END AS secs,
-   (SELECT MAX(DATEDIFF(SECOND, a.transaction_begin_time, GETDATE())) FROM sys.dm_tran_session_transactions x JOIN sys.dm_tran_active_transactions a ON a.transaction_id = x.transaction_id WHERE x.session_id = s.session_id) AS xact,
+   CASE WHEN r.session_id IS NULL THEN DATEDIFF(SECOND, CASE WHEN s.last_request_end_time > '20000101' THEN s.last_request_end_time END, GETDATE()) ELSE r.total_elapsed_time / 1000 END AS secs,
+   (SELECT MAX(DATEDIFF(SECOND, CASE WHEN a.transaction_begin_time > '20000101' THEN a.transaction_begin_time END, GETDATE())) FROM sys.dm_tran_session_transactions x JOIN sys.dm_tran_active_transactions a ON a.transaction_id = x.transaction_id WHERE x.session_id = s.session_id) AS xact,
    t.text AS q, CONVERT(varchar(33), s.login_time, 126) AS born, CONVERT(varchar(33), r.start_time, 126) AS began, CASE WHEN r.session_id IS NULL THEN 1 ELSE 0 END AS idle
    FROM sys.dm_exec_sessions s LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id
    OUTER APPLY (SELECT TOP 1 k.most_recent_sql_handle AS h FROM sys.dm_exec_connections k WHERE k.session_id = s.session_id) c
