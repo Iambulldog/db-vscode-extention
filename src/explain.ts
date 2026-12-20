@@ -134,13 +134,16 @@ export function readMy(rows: Row[]): Plan {
     const type = String(r.type ?? '').toLowerCase();
     const extra = String(r.extra ?? '');
     const n = num(r.rows);
+    const counted = num(r.r_rows);
+    // for a sorted table MariaDB counts what comes out of the sort, not what was read
+    const sorted = /Using filesort/i.test(extra);
     const step: Step = {
       depth: ids[i] > first ? 1 : 0,
       what: ACCESS[type] ?? (type || String(r.select_type ?? '')),
       on: r.table ? String(r.table) : undefined,
       index: r.key ? String(r.key) : undefined,
       rows: n,
-      actual: num(r.r_rows) === undefined ? undefined : Math.round(num(r.r_rows)!),
+      actual: counted === undefined || sorted ? undefined : Math.round(counted),
       notes: [],
       bad: [],
     };
@@ -155,6 +158,7 @@ export function readMy(rows: Row[]): Plan {
       else if (/join buffer/i.test(x)) step.bad.push(`Joins without an index (${x})`);
       else step.notes.push(x);
     }
+    if (sorted && counted !== undefined) step.notes.push(`${Math.round(counted)} row(s) came out of the sort`);
     step.bad.push(...off(n, step.actual));
     return step;
   });

@@ -132,7 +132,12 @@ for (const type of ['postgres', 'mysql', 'mariadb']) {
       const q = 'SELECT * FROM big WHERE k = 3 ORDER BY id -- why';
       const plan = await X.explain(d, type, 'dbc_s_a', q, false);
       assert(plan.steps.some((s) => s.on === 'big' && s.bad.length), JSON.stringify(plan.steps));
-      const real = await X.explain(d, type, 'dbc_s_a', q + '\n;', true);
+      // MariaDB does not tell how many rows were read when it sorts them
+      if (type === 'mariadb') {
+        const sorted = (await X.explain(d, type, 'dbc_s_a', q, true)).steps[0];
+        assert(sorted.actual === undefined && sorted.notes.includes('0 row(s) came out of the sort') && !sorted.bad.some((b) => /statistics/.test(b)), JSON.stringify(sorted));
+      }
+      const real = await X.explain(d, type, 'dbc_s_a', (type === 'mariadb' ? q.replace(' ORDER BY id', '') : q) + '\n;', true);
       assert(real.steps.some((s) => s.actual >= 1000), JSON.stringify(real.steps));
       await X.explain(d, type, 'dbc_s_a', 'DELETE FROM big', false);
       await assert.rejects(X.explain(d, type, 'dbc_s_a', 'DELETE FROM big', true), /changes data/);

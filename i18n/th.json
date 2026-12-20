@@ -1367,6 +1367,7 @@
  "<td class=\"c resp\" title=\"Click to expand\">": "<td class=\"c resp\" title=\"คลิกเพื่อกาง\">",
  "<th class=\"sort\" tabindex=\"0\" aria-sort=\"{0}\" title=\"Click to sort\">{1}</th>": "<th class=\"sort\" tabindex=\"0\" aria-sort=\"{0}\" title=\"คลิกเพื่อเรียงลำดับ\">{1}</th>",
  "<tr class=\"new\"><td class=\"idx\" title=\"New row\">+</td>{0}</tr>": "<tr class=\"new\"><td class=\"idx\" title=\"แถวใหม่\">+</td>{0}</tr>",
+ "{0} row(s) came out of the sort": "ได้ {0} แถวหลังเรียง",
  "(empty)": "(ว่าง)",
  "(unchanged)": "(ไม่เปลี่ยน)",
  "(binary)": "(ข้อมูล binary)",
