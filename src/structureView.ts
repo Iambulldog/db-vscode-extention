@@ -4,6 +4,9 @@ import { actionLog } from './actionLog';
 import { WIDTHS_CSS, WIDTHS_JS } from './columnWidths';
 import type { Driver } from './drivers';
 import { loadTab, tabsFor } from './inspect';
+import { displayName } from './names';
+import { PgTable, buildPgAlter, readTables } from './pgTable';
+import { tableName } from './pgTree';
 import { LoadedTable, buildAlter, ident, parseTable, readModel, str as myStrLiteral } from './tableModel';
 import { ConnectionConfig, nameOf } from './types';
 
@@ -136,44 +139,66 @@ async function runConfirmed(driver: Driver, db: string, sql: string): Promise<st
     actionLog.log(sql, 'Structure changed', Date.now() - t0);
     return undefined;
   } catch (e) {
-    const x = e as Error & { sqlState?: string; fatal?: boolean };
-    const lost = !x.sqlState || x.fatal;
+    const x = e as Error & { sqlState?: string; code?: string; fatal?: boolean };
+    // MySQL gives sqlState, PostgreSQL a code such as 42P07
+    const lost = !(x.sqlState || /^(?=.*\d)[0-9A-Z]{5}$/.test(x.code ?? '')) || x.fatal;
     const text = lost ? `${x.message}\nThe connection was lost, so it is not known whether the change was made. Refresh and check.` : x.message;
     actionLog.log(sql, text, Date.now() - t0, false);
     return actionLog.mask(text);
   }
 }
 
-/** Table editor for MySQL / MariaDB. */
+/** The table as it is now. */
+async function readTable(driver: Driver, pg: boolean, db: string, table: string): Promise<LoadedTable> {
+  if (!pg) return loadTable(driver, db, table);
+  return [...(await driver.session!(db, false, (s) => readTables(s.rows, table))).values()][0];
+}
+
+/** Table editor for MySQL, MariaDB and PostgreSQL. */
 export async function openTableEditor(host: Host, cfg: ConnectionConfig, target: Target & { table: string }) {
-  const panel = openPanel('tableEditor', target, `${target.table} - Table`, 'wrench');
+  const panel = openPanel('tableEditor', target, `${displayName(target.table)} - Table`, 'wrench');
   if (!panel) return;
   const view = panel.webview;
+  const pg = cfg.type === 'postgres';
   let table = target.table;
   let loaded: LoadedTable | undefined;
+  let refs: string[] = [];
   let busy = false;
 
   const load = async () => {
     loaded = undefined;
     try {
       const { driver } = await host.open(target.connectionId);
-      const next = await loadTable(driver, target.database, table);
-      const sets = await charsets(driver, target.database);
-      const engines = (await driver.query("SELECT ENGINE AS e FROM information_schema.ENGINES WHERE SUPPORT IN ('YES', 'DEFAULT') ORDER BY 1", target.database)).rows.map((r) => String(r.e));
+      const next = await readTable(driver, pg, target.database, table);
+      const sets = pg ? {} : await charsets(driver, target.database);
+      const engines = pg ? [] : (await driver.query("SELECT ENGINE AS e FROM information_schema.ENGINES WHERE SUPPORT IN ('YES', 'DEFAULT') ORDER BY 1", target.database)).rows.map((r) => String(r.e));
+      refs = await driver.tables(target.database);
       loaded = next;
-      void view.postMessage({ type: 'table', model: next.model, charsets: sets, engines });
+      void view.postMessage({ type: 'table', model: next.model, charsets: sets, engines, refs: refs.map((r) => ({ id: r, label: displayName(r) })) });
     } catch (e) {
       actionLog.log(`Open table editor ${table}`, (e as Error).message, 0, false);
       void view.postMessage({ type: 'failed', text: message(e) });
     }
   };
 
-  view.onDidReceiveMessage(async (m: { type?: string; model?: unknown; id?: number }) => {
+  view.onDidReceiveMessage(async (m: { type?: string; model?: unknown; id?: number; table?: string }) => {
     if (m?.type === 'ready' || m?.type === 'reload') return void (busy || (await load()));
+    if (m?.type === 'refcols') {
+      const of = refs.find((r) => r === m.table);
+      if (of === undefined) return;
+      try {
+        const { driver } = await host.open(target.connectionId);
+        const columns = (await driver.columns(target.database, of)).map((c) => ({ name: c.name, pk: c.key === 'PRI' }));
+        void view.postMessage({ type: 'refcols', table: of, columns });
+      } catch (e) {
+        void view.postMessage({ type: 'result', error: message(e) });
+      }
+      return;
+    }
     if (!loaded || !['preview', 'apply', 'script'].includes(m?.type ?? '')) return;
     let plan;
     try {
-      plan = buildAlter(target.database, loaded, readModel(m.model));
+      plan = pg ? buildPgAlter(loaded as PgTable, readModel(m.model)) : buildAlter(target.database, loaded, readModel(m.model));
     } catch (e) {
       return void view.postMessage({ type: 'plan', id: m.id, error: (e as Error).message });
     }
@@ -186,22 +211,23 @@ export async function openTableEditor(host: Host, cfg: ConnectionConfig, target:
     try {
       const lose = plan.dropped.length ? `Dropping ${plan.dropped.map((d) => `"${d}"`).join(', ')} deletes the data in ${plan.dropped.length === 1 ? 'that column' : 'those columns'} for good.\n\n` : '';
       const ok = await vscode.window.showWarningMessage(
-        `Change table "${table}" in ${target.database} on ${nameOf(cfg)}?`,
+        `Change table "${displayName(table)}" in ${target.database} on ${nameOf(cfg)}?`,
         { modal: true, detail: `${lose}On a large table this can take long and block writes.\n\n${plan.sql.length > 3000 ? plan.sql.slice(0, 3000) + '\n… (the full statement is in the preview)' : plan.sql}` },
         'Apply',
       );
       if (ok !== 'Apply') return;
       const { driver } = await host.open(target.connectionId);
-      if (structure(await showCreate(driver, target.database, table)) !== structure(loaded.ddl)) {
+      const now = pg ? (await readTable(driver, pg, target.database, table)).ddl : structure(await showCreate(driver, target.database, table));
+      if (now !== (pg ? loaded.ddl : structure(loaded.ddl))) {
         return void view.postMessage({ type: 'result', error: 'Someone changed this table after you opened it, so nothing was done. Press Revert to load it again.' });
       }
       const error = await runConfirmed(driver, target.database, plan.sql);
       if (error) return void view.postMessage({ type: 'result', error });
       if (plan.renamedTo) {
-        table = plan.renamedTo;
-        panel.title = `${table} - Table`;
+        table = pg ? tableName((loaded as PgTable).schema, plan.renamedTo) : plan.renamedTo;
+        panel.title = `${displayName(table)} - Table`;
       }
-      vscode.window.showInformationMessage(`Table "${table}" was changed.`);
+      vscode.window.showInformationMessage(`Table "${displayName(table)}" was changed.`);
       host.changed(cfg.id);
       await load();
     } catch (e) {
@@ -211,7 +237,7 @@ export async function openTableEditor(host: Host, cfg: ConnectionConfig, target:
       void view.postMessage({ type: 'busy', on: false });
     }
   });
-  view.html = page('table editor', TABLE_HTML, TABLE_JS, { schema: target.database, conn: nameOf(cfg) }, cfg.production);
+  view.html = page('table editor', TABLE_HTML, TABLE_JS, { schema: target.database, conn: nameOf(cfg), pg }, cfg.production);
 }
 
 /** Character set and collation of a MySQL / MariaDB database. */
@@ -412,44 +438,60 @@ const TABLE_HTML = `
   .checks label { display: flex; gap: 6px; align-items: center; }
   .row { display: flex; gap: 8px; margin: 8px 0; align-items: center; flex-wrap: wrap; }
   details { margin: 8px 0; } summary { cursor: pointer; }
+  #items td, #items th { padding: 4px 6px; border: 0; border-bottom: 1px solid var(--vscode-panel-border); white-space: normal; max-width: none; overflow: visible; vertical-align: top; }
+  /* one block per index or key, so that nothing is out of sight in a narrow editor */
+  #itemBox { max-height: none; }
+  #items, #items tbody { display: block; width: auto !important; } #items thead { display: none; }
+  #items tr { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: flex-start; padding: 6px; border-bottom: 1px solid var(--vscode-panel-border); }
+  #items td { border: 0; width: auto !important; } #items td:nth-child(1) { flex: 0 0 110px; } #items td:nth-child(2) { flex: 0 1 220px; overflow-wrap: anywhere; } #items td:nth-child(3) { flex: 1 1 300px; min-width: 0; }
+  #items tr.new { box-shadow: inset 3px 0 var(--vscode-gitDecoration-addedResourceForeground, green); }
+  #items tr.gone td:not(:last-child) { opacity: .5; text-decoration: line-through; }
+  #items input, #items select { width: auto; max-width: 230px; } #items code { font-size: 12px; overflow-wrap: anywhere; }
+  .pick { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; } .pick + .pick { margin-top: 6px; } .pick button { padding: 2px 8px; }
 </style>
 <header><div><div class="sub" id="conn"></div><h1>Table editor</h1></div>
   <button class="primary" id="apply" disabled>Apply…</button><button id="script" disabled title="Open the SQL in an editor without running it">Open as script</button><button id="revert">Revert</button></header>
 <div class="error" id="error" hidden></div>
 <p class="note" id="loading">Loading…</p>
 <div id="main" hidden>
-  <div class="top"><label for="tname">Name</label><input id="tname"><span class="sub">Schema</span><b id="schema"></b></div>
+  <div class="top"><label for="tname">Name</label><input id="tname"><span class="sub" id="where">Schema</span><b id="schema"></b></div>
   <details><summary>Table options</summary><div class="opts">
-    <label for="tcs">Character set</label><select id="tcs"></select><label for="tco">Collation</label><select id="tco"></select>
-    <label for="engine">Engine</label><select id="engine"></select><label for="tcm">Comment</label><input id="tcm"></div></details>
-  <div class="row"><button id="add">Add column</button><button id="del">Delete column</button><button id="up" title="Move up">↑</button><button id="down" title="Move down">↓</button></div>
+    <label for="tcs" data-my>Character set</label><select id="tcs" data-my></select><label for="tco" data-my>Collation</label><select id="tco" data-my></select>
+    <label for="engine" data-my>Engine</label><select id="engine" data-my></select><label for="tcm">Comment</label><input id="tcm"></div></details>
+  <div class="row"><button id="add">Add column</button><button id="del">Delete column</button><button id="up" title="Move up" data-my>↑</button><button id="down" title="Move down" data-my>↓</button></div>
   <div class="grid" id="wrap"><table id="cols"><thead><tr><th>Column</th><th>Datatype</th>
-    <th class="c" title="Primary key">PK</th><th class="c" title="Not null">NN</th><th class="c" title="Unique">UQ</th><th class="c" title="Binary: compare text byte by byte">B</th>
-    <th class="c" title="Unsigned">UN</th><th class="c" title="Zero fill">ZF</th><th class="c" title="Auto increment">AI</th><th class="c" title="Generated">G</th>
+    <th class="c" title="Primary key">PK</th><th class="c" title="Not null">NN</th><th class="c" title="Unique">UQ</th><th class="c" title="Binary: compare text byte by byte" data-my>B</th>
+    <th class="c" title="Unsigned" data-my>UN</th><th class="c" title="Zero fill" data-my>ZF</th><th class="c" title="Auto increment (identity)">AI</th><th class="c" title="Generated" data-my>G</th>
     <th>Default / Expression</th></tr></thead><tbody id="rows"></tbody></table></div>
   <datalist id="types"></datalist>
   <div id="detail"><h2 id="dtitle"></h2><div class="error" id="locked" hidden></div>
     <div class="detail">
       <label for="dname">Column name</label><input id="dname"><label for="dtype">Datatype</label><input id="dtype" list="types">
-      <label for="dcs">Character set</label><select id="dcs"></select><label for="dco">Collation</label><select id="dco"></select>
-      <label for="ddef">Default</label><input id="ddef"><span>Storage</span><div class="checks"><label><input type="radio" name="gen" id="gv"> Virtual</label><label><input type="radio" name="gen" id="gs"> Stored</label></div>
+      <label for="dcs" data-my>Character set</label><select id="dcs" data-my></select><label for="dco" data-my>Collation</label><select id="dco" data-my></select>
+      <label for="ddef">Default</label><input id="ddef"><span data-my>Storage</span><div class="checks" data-my><label><input type="radio" name="gen" id="gv"> Virtual</label><label><input type="radio" name="gen" id="gs"> Stored</label></div>
       <label for="dcm">Comment</label><textarea id="dcm" rows="3"></textarea><span></span>
       <div class="checks"><label><input type="checkbox" data-f="pk"> Primary key</label><label><input type="checkbox" data-f="nn"> Not null</label><label><input type="checkbox" data-f="uq"> Unique</label>
-        <label><input type="checkbox" data-f="bin"> Binary</label><label><input type="checkbox" data-f="unsigned"> Unsigned</label><label><input type="checkbox" data-f="zerofill"> Zero fill</label>
-        <label><input type="checkbox" data-f="ai"> Auto increment</label><label><input type="checkbox" data-f="gen"> Generated</label></div>
+        <label data-my><input type="checkbox" data-f="bin"> Binary</label><label data-my><input type="checkbox" data-f="unsigned"> Unsigned</label><label data-my><input type="checkbox" data-f="zerofill"> Zero fill</label>
+        <label><input type="checkbox" data-f="ai"> Auto increment</label><label data-my><input type="checkbox" data-f="gen"> Generated</label></div>
     </div></div>
+  <h2>Indexes and foreign keys</h2>
+  <div class="row"><button id="addIndex">Add index</button><button id="addKey">Add foreign key</button><span class="note" style="margin:0">A unique index of one column is the UQ box of that column.</span></div>
+  <div class="grid" id="itemBox"><table id="items"><thead><tr><th>Kind</th><th>Name</th><th>Definition</th><th></th></tr></thead><tbody id="itemRows"></tbody></table></div>
   <h2>SQL to run</h2><pre id="sql">No changes.</pre>
 </div>`;
 
 const TABLE_JS = `
 let orig = null, model = null, sets = {}, sel = 0, busy = false, seq = 0, timer, ready = false;
+let items = [], refs = []; const refCols = {}; // new items hold the columns themselves, so a new name is followed
 const gone = new Set(); // deleted columns stay visible, crossed out, until Apply
 const clone = (x) => JSON.parse(JSON.stringify(x));
 $('conn').textContent = DATA.conn; $('schema').textContent = DATA.schema;
-for (const t of ['INT','BIGINT','SMALLINT','TINYINT','TINYINT(1)','MEDIUMINT','DECIMAL(10,2)','FLOAT','DOUBLE','BIT(1)','CHAR(36)','VARCHAR(45)','VARCHAR(100)','VARCHAR(255)','TINYTEXT','TEXT','MEDIUMTEXT','LONGTEXT','JSON','DATE','DATETIME','DATETIME(6)','TIMESTAMP','TIME','YEAR','BINARY(16)','VARBINARY(255)','BLOB','MEDIUMBLOB','LONGBLOB',"ENUM('a','b')","SET('a','b')"]) $('types').append(el('option', { value: t }));
+if (DATA.pg) { for (const x of document.querySelectorAll('[data-my]')) x.hidden = true; $('where').textContent = 'Database'; }
+const PG_TYPES = ['integer','bigint','smallint','numeric(10,2)','real','double precision','boolean','text','varchar(45)','varchar(255)','char(36)','uuid','date','time','timestamp','timestamptz','interval','json','jsonb','bytea','inet','text[]','integer[]'];
+for (const t of DATA.pg ? PG_TYPES : ['INT','BIGINT','SMALLINT','TINYINT','TINYINT(1)','MEDIUMINT','DECIMAL(10,2)','FLOAT','DOUBLE','BIT(1)','CHAR(36)','VARCHAR(45)','VARCHAR(100)','VARCHAR(255)','TINYTEXT','TEXT','MEDIUMTEXT','LONGTEXT','JSON','DATE','DATETIME','DATETIME(6)','TIMESTAMP','TIME','YEAR','BINARY(16)','VARBINARY(255)','BLOB','MEDIUMBLOB','LONGBLOB',"ENUM('a','b')","SET('a','b')"]) $('types').append(el('option', { value: t }));
 const isText = (c) => /^\\s*(char|varchar|tinytext|text|mediumtext|longtext|enum|set)\\b/i.test(c.type);
-const isNum = (c) => /^\\s*(tinyint|smallint|mediumint|int|integer|bigint|decimal|dec|numeric|fixed|float|double|real)\\b/i.test(c.type);
-const FLAGS = ['pk', 'nn', 'uq', 'bin', 'unsigned', 'zerofill', 'ai', 'gen'];
+const isNum = (c) => DATA.pg ? /^\\s*(smallint|integer|int|bigint|int[248])\\s*$/i.test(c.type) : /^\\s*(tinyint|smallint|mediumint|int|integer|bigint|decimal|dec|numeric|fixed|float|double|real)\\b/i.test(c.type);
+const FLAGS = DATA.pg ? ['pk', 'nn', 'uq', 'ai'] : ['pk', 'nn', 'uq', 'bin', 'unsigned', 'zerofill', 'ai', 'gen'];
 const charsetOf = (c) => c.charset || model.charset;
 const get = (c, f) => f === 'bin' ? isText(c) && /_bin$/.test(c.collation) : f === 'gen' ? !!c.generated : !!c[f];
 const can = (c, f) => {
@@ -458,7 +500,7 @@ const can = (c, f) => {
   if (c.locked) return false;
   if (f === 'unsigned' || f === 'zerofill' || f === 'ai') return isNum(c) && !(f === 'ai' && c.generated);
   if (f === 'bin') return isText(c) && (get(c, f) || !!(sets[charsetOf(c)] || []).includes(charsetOf(c) + '_bin'));
-  if (f === 'nn') return !c.pk;
+  if (f === 'nn') return !c.pk && !(DATA.pg && c.ai);
   if (f === 'gen') return !c.ai;
   return true;
 };
@@ -470,10 +512,11 @@ const set = (c, f, on) => {
   else c[f] = on;
   if (f === 'pk' && on) { c.nn = true; if (/^null$/i.test(c.def.trim())) c.def = ''; }
   if (f === 'nn' && on && /^null$/i.test(c.def.trim())) c.def = '';
-  if (f === 'ai' && on) c.def = '';
+  if (f === 'ai' && on) { c.def = ''; if (DATA.pg) c.nn = true; }
   if (f === 'zerofill' && on) c.unsigned = true;
 };
-const want = () => ({ ...model, columns: model.columns.filter((c) => !gone.has(c)) });
+const want = () => ({ ...model, columns: model.columns.filter((c) => !gone.has(c)), items: items.filter((x) => !x.gone).map((x) => x.orig !== undefined ? { orig: x.orig }
+  : { name: x.name, kind: x.kind, columns: x.columns.map((c) => c.name), ref: x.ref, refColumns: x.refColumns, onDelete: x.onDelete, onUpdate: x.onUpdate }) });
 const ask = () => { clearTimeout(timer); ready = false; buttons(); timer = setTimeout(() => vscode.postMessage({ type: 'preview', id: ++seq, model: want() }), 200); };
 const buttons = () => {
   $('apply').disabled = $('script').disabled = busy || !ready; $('revert').disabled = busy;
@@ -495,7 +538,7 @@ const sync = () => {
       else { if (x !== document.activeElement) x.value = c[f]; x.disabled = busy || gone.has(c) || !!c.locked; }
     }
   });
-  detail(); buttons();
+  detail(); buttons(); drawItems();
 };
 const detail = () => {
   const c = model.columns[sel]; $('detail').hidden = !c; if (!c) return;
@@ -519,6 +562,32 @@ const rebuild = () => {
   }));
   sync();
 };
+const KINDS = { index: 'Index', unique: 'Unique', fulltext: 'Full text', spatial: 'Spatial', fk: 'Foreign key', check: 'Check', exclude: 'Exclude' };
+const drawItems = () => {
+  if ($('itemRows').contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+  const choose = (list, label, pick) => { const s = el('select', { ariaLabel: label, disabled: busy }, el('option', { value: '', textContent: label }), ...list.map((o) => el('option', { value: o.id, textContent: o.label }))); s.onchange = () => { pick(s.value); drawItems(); ask(); }; return s; };
+  const chips = (list, name, options, add) => el('div', { className: 'pick' }, ...list.map((c, i) => el('button', { textContent: name(c) + ' ✕', title: 'Take it out', disabled: busy, onclick: () => { list.splice(i, 1); drawItems(); ask(); } })), choose(options, list.length ? 'Add column…' : 'Choose column…', add));
+  const columns = (x) => { const free = model.columns.filter((c) => !gone.has(c) && !x.columns.includes(c)); return chips(x.columns, (c) => c.name, free.map((c, i) => ({ id: String(i), label: c.name })), (v) => { if (v !== '') x.columns.push(free[Number(v)]); }); };
+  $('itemRows').replaceChildren(...items.map((x) => {
+    if (x.orig !== undefined) return el('tr', { className: x.gone ? 'gone' : '' }, el('td', { textContent: KINDS[x.kind] }), el('td', { textContent: x.name }), el('td', {}, el('code', { textContent: x.def })),
+      el('td', {}, el('button', { textContent: x.gone ? 'Keep' : 'Delete', disabled: busy, onclick: () => { x.gone = !x.gone; drawItems(); ask(); } })));
+    const name = el('input', { value: x.name, placeholder: 'Name (automatic)', ariaLabel: 'Name', disabled: busy }); name.oninput = () => { x.name = name.value; ask(); };
+    const body = el('td', {}, columns(x));
+    let kind = KINDS.fk;
+    if (x.kind === 'fk') {
+      const to = choose(refs, 'Refers to table…', (v) => { x.ref = v; x.refColumns = []; if (v && !refCols[v]) vscode.postMessage({ type: 'refcols', table: v }); else if (v) first(x); }); to.value = x.ref;
+      const there = (refCols[x.ref] || []).filter((c) => !x.refColumns.includes(c.name));
+      const act = (f, label) => { const s = choose(['CASCADE', 'SET NULL', 'RESTRICT', 'NO ACTION', ...(DATA.pg ? ['SET DEFAULT'] : [])].map((a) => ({ id: a, label: label + ' ' + a })), label + ' (default)', (v) => { x[f] = v; }); s.value = x[f]; return s; };
+      body.append(el('div', { className: 'pick' }, '→ ', to), ...(x.ref ? [chips(x.refColumns, (c) => c, there.map((c) => ({ id: c.name, label: c.name })), (v) => { if (v) x.refColumns.push(v); })] : []), el('div', { className: 'pick' }, act('onDelete', 'ON DELETE'), act('onUpdate', 'ON UPDATE')));
+    } else { kind = el('select', { ariaLabel: 'Kind', disabled: busy }, ...(DATA.pg ? ['index', 'unique'] : ['index', 'unique', 'fulltext', 'spatial']).map((k) => el('option', { value: k, textContent: KINDS[k] }))); kind.value = x.kind; kind.onchange = () => { x.kind = kind.value; ask(); }; }
+    return el('tr', { className: 'new' }, el('td', {}, kind), el('td', {}, name), body, el('td', {}, el('button', { textContent: 'Remove', disabled: busy, onclick: () => { items.splice(items.indexOf(x), 1); drawItems(); ask(); } })));
+  }));
+  $('itemBox').hidden = !items.length; $('addIndex').disabled = $('addKey').disabled = busy;
+};
+// most foreign keys point to the primary key
+const first = (x) => { if (!x.refColumns.length) x.refColumns = (refCols[x.ref] || []).filter((c) => c.pk).map((c) => c.name); };
+const addItem = (kind) => { const c = model.columns[sel]; items.push({ name: '', kind, columns: c && !gone.has(c) ? [c] : [], ref: '', refColumns: [], onDelete: '', onUpdate: '' }); drawItems(); $('itemRows').lastChild.scrollIntoView({ block: 'nearest' }); ask(); };
+$('addIndex').onclick = () => addItem('index'); $('addKey').onclick = () => addItem('fk');
 const tableOptions = () => {
   $('tname').value = model.name; $('tcm').value = model.comment; fillCharsets($('tcs'), $('tco'), sets, model.charset, model.collation); $('engine').value = model.engine;
 };
@@ -540,6 +609,7 @@ $('add').onclick = () => {
 };
 $('del').onclick = () => {
   const c = model.columns[sel];
+  for (const x of items) if (x.orig === undefined) x.columns = x.columns.filter((y) => y !== c);
   if (c.orig === undefined) { model.columns.splice(sel, 1); sel = Math.max(0, sel - 1); rebuild(); }
   else { gone.has(c) ? gone.delete(c) : gone.add(c); sync(); }
   ask();
@@ -553,13 +623,14 @@ $('revert').onclick = () => { fail(); vscode.postMessage({ type: 'reload' }); };
 window.addEventListener('message', (e) => {
   const m = e.data;
   if (m.type === 'table') {
-    orig = m.model; model = clone(m.model); sets = m.charsets; gone.clear(); sel = Math.min(sel, model.columns.length - 1); ready = false; clearTimeout(timer); seq++;
+    orig = m.model; model = clone(m.model); items = model.items || []; refs = m.refs; for (const k in refCols) delete refCols[k]; sets = m.charsets; gone.clear(); sel = Math.min(sel, model.columns.length - 1); ready = false; clearTimeout(timer); seq++;
     const engines = m.engines.includes(model.engine) ? m.engines : [model.engine, ...m.engines];
     $('engine').replaceChildren(...engines.map((n) => el('option', { value: n, textContent: n })));
     $('loading').hidden = true; $('main').hidden = false; fail(); tableOptions(); rebuild(); $('sql').textContent = 'No changes.';
   } else if (m.type === 'failed') { $('loading').hidden = true; $('main').hidden = true; model = null; buttons(); fail(m.text); }
   else if (m.type === 'plan' && m.id === seq) { ready = !!m.sql; $('sql').textContent = m.error || m.sql || 'No changes.'; $('sql').style.color = m.error ? 'var(--vscode-errorForeground)' : ''; buttons(); }
   else if (m.type === 'result') { fail(m.error); $('error').scrollIntoView({ block: 'nearest' }); }
+  else if (m.type === 'refcols') { refCols[m.table] = m.columns; for (const x of items) if (x.orig === undefined && x.ref === m.table) first(x); drawItems(); ask(); }
   else if (m.type === 'busy') { busy = m.on; if (model) sync(); }
 });
 vscode.postMessage({ type: 'ready' });`;

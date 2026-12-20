@@ -14,7 +14,7 @@ test('the packed file loads, and only needs what VS Code has', () => {
   const file = path.join(root, manifest.main);
   assert.equal(typeof require(file).activate, 'function');
   const { builtinModules } = require('module');
-  const asked = new Set([...fs.readFileSync(file, 'utf8').matchAll(/\brequire\("([^"./][^"]*)"\)/g)].map((m) => m[1]));
+  const asked = new Set([...fs.readdirSync(path.dirname(file)).filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(path.join(path.dirname(file), f), 'utf8')).join('\n').matchAll(/\brequire\("([^"./][^"]*)"\)/g)].map((m) => m[1]));
   const other = [...asked].filter((m) => !m.startsWith('node:') && !builtinModules.includes(m) && m !== 'vscode');
   // libraries ask for these and go on without them
   const optional = /^(cardinal|supports-color|cpu-features|pg-native|pg-cloudflare|kerberos|snappy|aws4|socks|gcp-metadata|mongodb-client-encryption|@mongodb-js\/zstd|@aws-sdk\/credential-providers|bufferutil|utf-8-validate|encoding|cloudflare:sockets|@opentelemetry\/api|@node-rs\/xxhash)$/;

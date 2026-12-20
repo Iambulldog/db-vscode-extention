@@ -2,7 +2,7 @@
   "name": "db-connect",
   "displayName": "DB Connect",
   "description": "Database client for VS Code: browse, query and edit MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, MongoDB and Redis, with SSH tunnel and an Action Output log",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "publisher": "iambulldog",
   "license": "MIT",
   "engines": {
@@ -226,6 +226,220 @@
         "title": "Clear the Search",
         "category": "DB Connect",
         "icon": "$(close)"
+      },
+      {
+        "command": "dbConnect.explain",
+        "title": "Explain Query",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "dbConnect.compare",
+        "title": "Compare Structure With…",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "dbConnect.exportConnections",
+        "title": "Export Connections…"
+      },
+      {
+        "command": "dbConnect.importConnections",
+        "title": "Import Connections…"
+      },
+      {
+        "command": "dbConnect.language",
+        "title": "DB Connect: Language / ภาษา…"
+      },
+      {
+        "command": "dbConnect.addConnection.th",
+        "title": "เพิ่มการเชื่อมต่อ",
+        "icon": "$(add)"
+      },
+      {
+        "command": "dbConnect.refreshAll.th",
+        "title": "โหลดใหม่",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "dbConnect.refresh.th",
+        "title": "โหลดใหม่",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "dbConnect.editConnection.th",
+        "title": "แก้ไขการเชื่อมต่อ",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "dbConnect.deleteConnection.th",
+        "title": "ลบการเชื่อมต่อ",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "dbConnect.newQuery.th",
+        "title": "เปิด query ใหม่",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "dbConnect.openTable.th",
+        "title": "เปิดข้อมูลตาราง",
+        "icon": "$(table)"
+      },
+      {
+        "command": "dbConnect.tableInfo.th",
+        "title": "ดูรายละเอียดตาราง",
+        "icon": "$(info)"
+      },
+      {
+        "command": "dbConnect.alterTable.th",
+        "title": "แก้ตาราง",
+        "icon": "$(wrench)"
+      },
+      {
+        "command": "dbConnect.schemaInfo.th",
+        "title": "ดูรายละเอียด schema",
+        "icon": "$(info)"
+      },
+      {
+        "command": "dbConnect.alterSchema.th",
+        "title": "แก้ schema",
+        "icon": "$(wrench)"
+      },
+      {
+        "command": "dbConnect.copyName.th",
+        "title": "คัดลอกชื่อ"
+      },
+      {
+        "command": "dbConnect.runQuery.th",
+        "title": "DB Connect: รัน query",
+        "icon": "$(play)"
+      },
+      {
+        "command": "dbConnect.selectConnection.th",
+        "title": "DB Connect: เลือกการเชื่อมต่อที่ใช้"
+      },
+      {
+        "command": "dbConnect.checkForUpdates.th",
+        "title": "DB Connect: ตรวจหารุ่นใหม่"
+      },
+      {
+        "command": "dbConnect.forgetSshHost.th",
+        "title": "DB Connect: ลืมเซิร์ฟเวอร์ SSH ที่เชื่อถือ"
+      },
+      {
+        "command": "dbConnect.clearActionOutput.th",
+        "title": "DB Connect: ล้าง Action Output",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "dbConnect.exportTable.th",
+        "title": "ส่งออกข้อมูล…"
+      },
+      {
+        "command": "dbConnect.importTable.th",
+        "title": "นำเข้าข้อมูล…"
+      },
+      {
+        "command": "dbConnect.exportDatabase.th",
+        "title": "ส่งออกฐานข้อมูล…"
+      },
+      {
+        "command": "dbConnect.importSql.th",
+        "title": "นำเข้าไฟล์ลงฐานข้อมูล…"
+      },
+      {
+        "command": "dbConnect.importOnServer.th",
+        "title": "นำเข้าบนเซิร์ฟเวอร์…"
+      },
+      {
+        "command": "dbConnect.exportOnServer.th",
+        "title": "ส่งออกบนเซิร์ฟเวอร์…"
+      },
+      {
+        "command": "dbConnect.serverJobs.th",
+        "title": "งานบนเซิร์ฟเวอร์"
+      },
+      {
+        "command": "dbConnect.newFolder.th",
+        "title": "โฟลเดอร์ใหม่",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "dbConnect.renameFolder.th",
+        "title": "เปลี่ยนชื่อโฟลเดอร์…"
+      },
+      {
+        "command": "dbConnect.deleteFolder.th",
+        "title": "ลบโฟลเดอร์"
+      },
+      {
+        "command": "dbConnect.moveToFolder.th",
+        "title": "ย้ายไปโฟลเดอร์…"
+      },
+      {
+        "command": "dbConnect.stopQuery.th",
+        "title": "หยุด query",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "dbConnect.queryHistory.th",
+        "title": "ประวัติ query",
+        "icon": "$(history)"
+      },
+      {
+        "command": "dbConnect.savedQueries.th",
+        "title": "query ที่บันทึกไว้",
+        "icon": "$(bookmark)"
+      },
+      {
+        "command": "dbConnect.saveQuery.th",
+        "title": "บันทึก query…",
+        "icon": "$(save)"
+      },
+      {
+        "command": "dbConnect.processes.th",
+        "title": "Session และ query ที่กำลังรัน",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "dbConnect.history.th",
+        "title": "ประวัติการเปลี่ยนแปลง",
+        "icon": "$(history)"
+      },
+      {
+        "command": "dbConnect.search.th",
+        "title": "ค้นหาการเชื่อมต่อ ฐานข้อมูล และตาราง",
+        "category": "DB Connect",
+        "icon": "$(search)"
+      },
+      {
+        "command": "dbConnect.filterRows.th",
+        "title": "ค้นหาในรายการนี้",
+        "category": "DB Connect",
+        "icon": "$(search)"
+      },
+      {
+        "command": "dbConnect.clearFilter.th",
+        "title": "ล้างการค้นหา",
+        "category": "DB Connect",
+        "icon": "$(close)"
+      },
+      {
+        "command": "dbConnect.explain.th",
+        "title": "อธิบาย query",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "dbConnect.compare.th",
+        "title": "เทียบโครงสร้างกับ…",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "dbConnect.exportConnections.th",
+        "title": "ส่งออกการเชื่อมต่อ…"
+      },
+      {
+        "command": "dbConnect.importConnections.th",
+        "title": "นำเข้าการเชื่อมต่อ…"
       }
     ],
     "languages": [
@@ -266,164 +480,349 @@
       "view/title": [
         {
           "command": "dbConnect.search",
-          "when": "view == dbConnect.connections",
+          "when": "view == dbConnect.connections && config.dbConnect.language != 'th'",
+          "group": "navigation@1"
+        },
+        {
+          "command": "dbConnect.search.th",
+          "when": "view == dbConnect.connections && config.dbConnect.language == 'th'",
           "group": "navigation@1"
         },
         {
           "command": "dbConnect.addConnection",
-          "when": "view == dbConnect.connections",
+          "when": "view == dbConnect.connections && config.dbConnect.language != 'th'",
+          "group": "navigation@2"
+        },
+        {
+          "command": "dbConnect.addConnection.th",
+          "when": "view == dbConnect.connections && config.dbConnect.language == 'th'",
           "group": "navigation@2"
         },
         {
           "command": "dbConnect.newFolder",
-          "when": "view == dbConnect.connections",
+          "when": "view == dbConnect.connections && config.dbConnect.language != 'th'",
+          "group": "navigation@3"
+        },
+        {
+          "command": "dbConnect.newFolder.th",
+          "when": "view == dbConnect.connections && config.dbConnect.language == 'th'",
           "group": "navigation@3"
         },
         {
           "command": "dbConnect.refreshAll",
-          "when": "view == dbConnect.connections",
+          "when": "view == dbConnect.connections && config.dbConnect.language != 'th'",
+          "group": "navigation@4"
+        },
+        {
+          "command": "dbConnect.refreshAll.th",
+          "when": "view == dbConnect.connections && config.dbConnect.language == 'th'",
           "group": "navigation@4"
         },
         {
           "command": "dbConnect.clearActionOutput",
-          "when": "view == dbConnect.actionOutput",
+          "when": "view == dbConnect.actionOutput && config.dbConnect.language != 'th'",
+          "group": "navigation"
+        },
+        {
+          "command": "dbConnect.clearActionOutput.th",
+          "when": "view == dbConnect.actionOutput && config.dbConnect.language == 'th'",
           "group": "navigation"
         },
         {
           "command": "dbConnect.queryHistory",
-          "when": "view == dbConnect.connections",
+          "when": "view == dbConnect.connections && config.dbConnect.language != 'th'",
+          "group": "navigation@5"
+        },
+        {
+          "command": "dbConnect.queryHistory.th",
+          "when": "view == dbConnect.connections && config.dbConnect.language == 'th'",
           "group": "navigation@5"
         },
         {
           "command": "dbConnect.savedQueries",
-          "when": "view == dbConnect.connections",
+          "when": "view == dbConnect.connections && config.dbConnect.language != 'th'",
           "group": "navigation@6"
+        },
+        {
+          "command": "dbConnect.savedQueries.th",
+          "when": "view == dbConnect.connections && config.dbConnect.language == 'th'",
+          "group": "navigation@6"
+        },
+        {
+          "command": "dbConnect.exportConnections",
+          "when": "view == dbConnect.connections && config.dbConnect.language != 'th'",
+          "group": "2_share@1"
+        },
+        {
+          "command": "dbConnect.exportConnections.th",
+          "when": "view == dbConnect.connections && config.dbConnect.language == 'th'",
+          "group": "2_share@1"
+        },
+        {
+          "command": "dbConnect.importConnections",
+          "when": "view == dbConnect.connections && config.dbConnect.language != 'th'",
+          "group": "2_share@2"
+        },
+        {
+          "command": "dbConnect.importConnections.th",
+          "when": "view == dbConnect.connections && config.dbConnect.language == 'th'",
+          "group": "2_share@2"
+        },
+        {
+          "command": "dbConnect.language",
+          "when": "view == dbConnect.connections",
+          "group": "3_language@1"
         }
       ],
       "view/item/context": [
         {
           "command": "dbConnect.refresh",
-          "when": "viewItem == connection",
+          "when": "viewItem == connection && config.dbConnect.language != 'th'",
+          "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.refresh.th",
+          "when": "viewItem == connection && config.dbConnect.language == 'th'",
           "group": "inline@1"
         },
         {
           "command": "dbConnect.schemaInfo",
-          "when": "viewItem == database",
+          "when": "viewItem == database && config.dbConnect.language != 'th'",
+          "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.schemaInfo.th",
+          "when": "viewItem == database && config.dbConnect.language == 'th'",
           "group": "inline@1"
         },
         {
           "command": "dbConnect.alterSchema",
-          "when": "viewItem == database",
+          "when": "viewItem == database && config.dbConnect.language != 'th'",
+          "group": "inline@2"
+        },
+        {
+          "command": "dbConnect.alterSchema.th",
+          "when": "viewItem == database && config.dbConnect.language == 'th'",
           "group": "inline@2"
         },
         {
           "command": "dbConnect.newQuery",
-          "when": "viewItem == connection || viewItem == database",
+          "when": "(viewItem == connection || viewItem == database) && config.dbConnect.language != 'th'",
+          "group": "inline@3"
+        },
+        {
+          "command": "dbConnect.newQuery.th",
+          "when": "(viewItem == connection || viewItem == database) && config.dbConnect.language == 'th'",
           "group": "inline@3"
         },
         {
           "command": "dbConnect.editConnection",
-          "when": "viewItem == connection",
+          "when": "viewItem == connection && config.dbConnect.language != 'th'",
+          "group": "inline@4"
+        },
+        {
+          "command": "dbConnect.editConnection.th",
+          "when": "viewItem == connection && config.dbConnect.language == 'th'",
           "group": "inline@4"
         },
         {
           "command": "dbConnect.deleteConnection",
-          "when": "viewItem == connection",
+          "when": "viewItem == connection && config.dbConnect.language != 'th'",
+          "group": "inline@5"
+        },
+        {
+          "command": "dbConnect.deleteConnection.th",
+          "when": "viewItem == connection && config.dbConnect.language == 'th'",
           "group": "inline@5"
         },
         {
           "command": "dbConnect.tableInfo",
-          "when": "viewItem == table",
+          "when": "viewItem == table && config.dbConnect.language != 'th'",
+          "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.tableInfo.th",
+          "when": "viewItem == table && config.dbConnect.language == 'th'",
           "group": "inline@1"
         },
         {
           "command": "dbConnect.alterTable",
-          "when": "viewItem == table",
+          "when": "viewItem == table && config.dbConnect.language != 'th'",
+          "group": "inline@2"
+        },
+        {
+          "command": "dbConnect.alterTable.th",
+          "when": "viewItem == table && config.dbConnect.language == 'th'",
           "group": "inline@2"
         },
         {
           "command": "dbConnect.openTable",
-          "when": "viewItem == table",
+          "when": "viewItem == table && config.dbConnect.language != 'th'",
+          "group": "inline@3"
+        },
+        {
+          "command": "dbConnect.openTable.th",
+          "when": "viewItem == table && config.dbConnect.language == 'th'",
           "group": "inline@3"
         },
         {
           "command": "dbConnect.copyName",
-          "when": "viewItem == table",
+          "when": "viewItem == table && config.dbConnect.language != 'th'",
+          "group": "2_copy"
+        },
+        {
+          "command": "dbConnect.copyName.th",
+          "when": "viewItem == table && config.dbConnect.language == 'th'",
           "group": "2_copy"
         },
         {
           "command": "dbConnect.editConnection",
-          "when": "viewItem == connection",
+          "when": "viewItem == connection && config.dbConnect.language != 'th'",
+          "group": "1_edit"
+        },
+        {
+          "command": "dbConnect.editConnection.th",
+          "when": "viewItem == connection && config.dbConnect.language == 'th'",
           "group": "1_edit"
         },
         {
           "command": "dbConnect.deleteConnection",
-          "when": "viewItem == connection",
+          "when": "viewItem == connection && config.dbConnect.language != 'th'",
+          "group": "1_edit"
+        },
+        {
+          "command": "dbConnect.deleteConnection.th",
+          "when": "viewItem == connection && config.dbConnect.language == 'th'",
           "group": "1_edit"
         },
         {
           "command": "dbConnect.exportTable",
-          "when": "viewItem == table",
+          "when": "viewItem == table && config.dbConnect.language != 'th'",
+          "group": "3_transfer@1"
+        },
+        {
+          "command": "dbConnect.exportTable.th",
+          "when": "viewItem == table && config.dbConnect.language == 'th'",
           "group": "3_transfer@1"
         },
         {
           "command": "dbConnect.importTable",
-          "when": "viewItem == table",
+          "when": "viewItem == table && config.dbConnect.language != 'th'",
+          "group": "3_transfer@2"
+        },
+        {
+          "command": "dbConnect.importTable.th",
+          "when": "viewItem == table && config.dbConnect.language == 'th'",
           "group": "3_transfer@2"
         },
         {
           "command": "dbConnect.exportDatabase",
-          "when": "viewItem == database",
+          "when": "viewItem == database && config.dbConnect.language != 'th'",
+          "group": "3_transfer@1"
+        },
+        {
+          "command": "dbConnect.exportDatabase.th",
+          "when": "viewItem == database && config.dbConnect.language == 'th'",
           "group": "3_transfer@1"
         },
         {
           "command": "dbConnect.importSql",
-          "when": "viewItem == database",
+          "when": "viewItem == database && config.dbConnect.language != 'th'",
+          "group": "3_transfer@2"
+        },
+        {
+          "command": "dbConnect.importSql.th",
+          "when": "viewItem == database && config.dbConnect.language == 'th'",
           "group": "3_transfer@2"
         },
         {
           "command": "dbConnect.importOnServer",
-          "when": "viewItem == database",
+          "when": "viewItem == database && config.dbConnect.language != 'th'",
+          "group": "4_server@1"
+        },
+        {
+          "command": "dbConnect.importOnServer.th",
+          "when": "viewItem == database && config.dbConnect.language == 'th'",
           "group": "4_server@1"
         },
         {
           "command": "dbConnect.exportOnServer",
-          "when": "viewItem == database",
+          "when": "viewItem == database && config.dbConnect.language != 'th'",
+          "group": "4_server@2"
+        },
+        {
+          "command": "dbConnect.exportOnServer.th",
+          "when": "viewItem == database && config.dbConnect.language == 'th'",
           "group": "4_server@2"
         },
         {
           "command": "dbConnect.serverJobs",
-          "when": "viewItem == database",
+          "when": "viewItem == database && config.dbConnect.language != 'th'",
+          "group": "4_server@3"
+        },
+        {
+          "command": "dbConnect.serverJobs.th",
+          "when": "viewItem == database && config.dbConnect.language == 'th'",
           "group": "4_server@3"
         },
         {
           "command": "dbConnect.addConnection",
-          "when": "view == dbConnect.connections && viewItem == group",
+          "when": "view == dbConnect.connections && viewItem == group && config.dbConnect.language != 'th'",
+          "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.addConnection.th",
+          "when": "view == dbConnect.connections && viewItem == group && config.dbConnect.language == 'th'",
           "group": "inline@1"
         },
         {
           "command": "dbConnect.addConnection",
-          "when": "view == dbConnect.connections && viewItem == group",
+          "when": "view == dbConnect.connections && viewItem == group && config.dbConnect.language != 'th'",
+          "group": "1_edit@1"
+        },
+        {
+          "command": "dbConnect.addConnection.th",
+          "when": "view == dbConnect.connections && viewItem == group && config.dbConnect.language == 'th'",
           "group": "1_edit@1"
         },
         {
           "command": "dbConnect.renameFolder",
-          "when": "viewItem == group",
+          "when": "viewItem == group && config.dbConnect.language != 'th'",
+          "group": "1_edit@2"
+        },
+        {
+          "command": "dbConnect.renameFolder.th",
+          "when": "viewItem == group && config.dbConnect.language == 'th'",
           "group": "1_edit@2"
         },
         {
           "command": "dbConnect.deleteFolder",
-          "when": "viewItem == group",
+          "when": "viewItem == group && config.dbConnect.language != 'th'",
+          "group": "1_edit@3"
+        },
+        {
+          "command": "dbConnect.deleteFolder.th",
+          "when": "viewItem == group && config.dbConnect.language == 'th'",
           "group": "1_edit@3"
         },
         {
           "command": "dbConnect.moveToFolder",
-          "when": "viewItem == connection",
+          "when": "viewItem == connection && config.dbConnect.language != 'th'",
+          "group": "2_folder"
+        },
+        {
+          "command": "dbConnect.moveToFolder.th",
+          "when": "viewItem == connection && config.dbConnect.language == 'th'",
           "group": "2_folder"
         },
         {
           "command": "dbConnect.processes",
-          "when": "viewItem == connection",
+          "when": "viewItem == connection && config.dbConnect.language != 'th'",
+          "group": "1_edit@0"
+        },
+        {
+          "command": "dbConnect.processes.th",
+          "when": "viewItem == connection && config.dbConnect.language == 'th'",
           "group": "1_edit@0"
         },
         {
@@ -433,40 +832,95 @@
         },
         {
           "command": "dbConnect.history",
-          "when": "viewItem == table || viewItem == database || viewItem == connection",
+          "when": "(viewItem == table || viewItem == database || viewItem == connection) && config.dbConnect.language != 'th'",
+          "group": "5_history"
+        },
+        {
+          "command": "dbConnect.history.th",
+          "when": "(viewItem == table || viewItem == database || viewItem == connection) && config.dbConnect.language == 'th'",
           "group": "5_history"
         },
         {
           "command": "dbConnect.clearFilter",
-          "when": "view == dbConnect.connections && viewItem == searching",
+          "when": "view == dbConnect.connections && viewItem == searching && config.dbConnect.language != 'th'",
           "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.clearFilter.th",
+          "when": "view == dbConnect.connections && viewItem == searching && config.dbConnect.language == 'th'",
+          "group": "inline@1"
+        },
+        {
+          "command": "dbConnect.compare",
+          "when": "viewItem == database && config.dbConnect.language != 'th'",
+          "group": "5_history@2"
+        },
+        {
+          "command": "dbConnect.compare.th",
+          "when": "viewItem == database && config.dbConnect.language == 'th'",
+          "group": "5_history@2"
         }
       ],
       "editor/title": [
         {
           "command": "dbConnect.runQuery",
-          "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis",
+          "when": "(editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis) && config.dbConnect.language != 'th'",
+          "group": "navigation@1"
+        },
+        {
+          "command": "dbConnect.runQuery.th",
+          "when": "(editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis) && config.dbConnect.language == 'th'",
           "group": "navigation@1"
         },
         {
           "command": "dbConnect.stopQuery",
-          "when": "dbConnect.running && (editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis)",
+          "when": "(dbConnect.running && (editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis)) && config.dbConnect.language != 'th'",
+          "group": "navigation@2"
+        },
+        {
+          "command": "dbConnect.stopQuery.th",
+          "when": "(dbConnect.running && (editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis)) && config.dbConnect.language == 'th'",
           "group": "navigation@2"
         },
         {
           "command": "dbConnect.saveQuery",
-          "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis",
+          "when": "(editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis) && config.dbConnect.language != 'th'",
+          "group": "1_dbconnect@1"
+        },
+        {
+          "command": "dbConnect.saveQuery.th",
+          "when": "(editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis) && config.dbConnect.language == 'th'",
           "group": "1_dbconnect@1"
         },
         {
           "command": "dbConnect.queryHistory",
-          "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis",
+          "when": "(editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis) && config.dbConnect.language != 'th'",
+          "group": "1_dbconnect@2"
+        },
+        {
+          "command": "dbConnect.queryHistory.th",
+          "when": "(editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis) && config.dbConnect.language == 'th'",
           "group": "1_dbconnect@2"
         },
         {
           "command": "dbConnect.savedQueries",
-          "when": "editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis",
+          "when": "(editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis) && config.dbConnect.language != 'th'",
           "group": "1_dbconnect@3"
+        },
+        {
+          "command": "dbConnect.savedQueries.th",
+          "when": "(editorLangId == sql || editorLangId == dbconnect-mongo || editorLangId == dbconnect-redis) && config.dbConnect.language == 'th'",
+          "group": "1_dbconnect@3"
+        },
+        {
+          "command": "dbConnect.explain",
+          "when": "editorLangId == sql && config.dbConnect.language != 'th'",
+          "group": "navigation@3"
+        },
+        {
+          "command": "dbConnect.explain.th",
+          "when": "editorLangId == sql && config.dbConnect.language == 'th'",
+          "group": "navigation@3"
         }
       ],
       "commandPalette": [
@@ -475,7 +929,15 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.refresh.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.editConnection",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.editConnection.th",
           "when": "false"
         },
         {
@@ -483,7 +945,15 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.deleteConnection.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.openTable",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.openTable.th",
           "when": "false"
         },
         {
@@ -491,7 +961,15 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.tableInfo.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.alterTable",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.alterTable.th",
           "when": "false"
         },
         {
@@ -499,7 +977,15 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.copyName.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.schemaInfo",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.schemaInfo.th",
           "when": "false"
         },
         {
@@ -507,7 +993,15 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.alterSchema.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.exportTable",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.exportTable.th",
           "when": "false"
         },
         {
@@ -515,7 +1009,15 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.importTable.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.exportDatabase",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.exportDatabase.th",
           "when": "false"
         },
         {
@@ -523,7 +1025,15 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.importSql.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.importOnServer",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.importOnServer.th",
           "when": "false"
         },
         {
@@ -531,7 +1041,15 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.exportOnServer.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.serverJobs",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.serverJobs.th",
           "when": "false"
         },
         {
@@ -539,7 +1057,15 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.newFolder.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.renameFolder",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.renameFolder.th",
           "when": "false"
         },
         {
@@ -547,15 +1073,31 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.deleteFolder.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.moveToFolder",
           "when": "false"
         },
         {
+          "command": "dbConnect.moveToFolder.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.stopQuery",
-          "when": "dbConnect.running"
+          "when": "dbConnect.running && config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.stopQuery.th",
+          "when": "dbConnect.running && config.dbConnect.language == 'th'"
         },
         {
           "command": "dbConnect.processes",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.processes.th",
           "when": "false"
         },
         {
@@ -567,12 +1109,152 @@
           "when": "false"
         },
         {
+          "command": "dbConnect.history.th",
+          "when": "false"
+        },
+        {
           "command": "dbConnect.filterRows",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.filterRows.th",
           "when": "false"
         },
         {
           "command": "dbConnect.clearFilter",
           "when": "false"
+        },
+        {
+          "command": "dbConnect.clearFilter.th",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.compare",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.compare.th",
+          "when": "false"
+        },
+        {
+          "command": "dbConnect.addConnection",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.addConnection.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.refreshAll",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.refreshAll.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.newQuery",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.newQuery.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.runQuery",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.runQuery.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.selectConnection",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.selectConnection.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.checkForUpdates",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.checkForUpdates.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.forgetSshHost",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.forgetSshHost.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.clearActionOutput",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.clearActionOutput.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.queryHistory",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.queryHistory.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.savedQueries",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.savedQueries.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.saveQuery",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.saveQuery.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.search",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.search.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.explain",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.explain.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.exportConnections",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.exportConnections.th",
+          "when": "config.dbConnect.language == 'th'"
+        },
+        {
+          "command": "dbConnect.importConnections",
+          "when": "config.dbConnect.language != 'th'"
+        },
+        {
+          "command": "dbConnect.importConnections.th",
+          "when": "config.dbConnect.language == 'th'"
         }
       ]
     },
@@ -599,6 +1281,20 @@
           "maximum": 1000,
           "default": 200,
           "description": "Queries kept in the history (0 turns it off). Queries that look like they hold a password are never kept."
+        },
+        "dbConnect.language": {
+          "type": "string",
+          "enum": [
+            "en",
+            "th"
+          ],
+          "enumDescriptions": [
+            "English",
+            "ไทย"
+          ],
+          "default": "en",
+          "scope": "application",
+          "description": "Language of DB Connect. Reload the window after a change. / ภาษาของ DB Connect เปลี่ยนแล้วให้โหลดหน้าต่างใหม่"
         }
       }
     },
@@ -667,7 +1363,8 @@
     "bundle": "tsc -p ./ && node esbuild.js",
     "test": "npm run bundle && node --test --test-force-exit --test-timeout=240000 test/*.test.js",
     "package": "vsce package",
-    "vscode:prepublish": "npm run bundle"
+    "vscode:prepublish": "npm run bundle",
+    "menus": "node i18n/menus.js"
   },
   "dependencies": {
     "bson": "^7.4.0",

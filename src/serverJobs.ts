@@ -329,6 +329,8 @@ async function download(c: Shell, root: string, j: Job) {
 
 const panels = new Map<string, { panel: vscode.WebviewPanel; refresh: () => void }>();
 
+const STATE: Record<string, string> = { done: 'Finished', failed: 'Failed', stopped: 'Stopped', lost: 'Ended without a result, for example because the server was restarted' };
+
 /** A page with the work on the server of this connection. It only looks: closing it changes nothing there. */
 export function openServerJobs(cfg: ConnectionConfig, getDriver: () => Promise<Driver>) {
   if (!ready(cfg)) return;
@@ -365,7 +367,7 @@ export function openServerJobs(cfg: ConnectionConfig, getDriver: () => Promise<D
       jobs = await jobsOf(await connect(), root, cfg);
       for (const j of jobs) {
         if (before.get(j.id) !== 'running' || j.state === 'running') continue;
-        const text = `${j.action === 'import' ? 'Import into' : 'Export of'} "${j.db}" on the server: ${j.state === 'done' ? 'finished' : j.state}.`;
+        const text = `${j.action === 'import' ? 'Import into' : 'Export of'} "${j.db}" on the server: ${STATE[j.state] ?? j.state}.`;
         actionLog.log(text, j.log.trim().split('\n').pop() ?? '', j.seconds * 1000, j.state === 'done');
         void (j.state === 'done' || j.state === 'stopped' ? vscode.window.showInformationMessage(text) : vscode.window.showErrorMessage(text));
       }
@@ -398,7 +400,7 @@ export function openServerJobs(cfg: ConnectionConfig, getDriver: () => Promise<D
       if (m.type === 'download' && j.action === 'export' && j.state === 'done') return await download(await connect(), root, j);
       if (m.type === 'stop' && j.state === 'running') {
         const detail = j.action === 'export' ? 'The unfinished file is deleted.' : 'What was imported before may stay in the database.';
-        if ((await vscode.window.showWarningMessage(`Stop the ${j.action} of "${j.db}"?`, { modal: true, detail }, 'Stop')) !== 'Stop') return;
+        if ((await vscode.window.showWarningMessage(j.action === 'import' ? `Stop this import into "${j.db}"?` : `Stop this export of "${j.db}"?`, { modal: true, detail }, 'Stop')) !== 'Stop') return;
         const c = await connect();
         await sh(c, `: >${shq(dir)}/stop`);
         // first its database sessions, so that nothing half-done is saved
@@ -430,7 +432,7 @@ function view(j: Job) {
     title: `${j.action === 'import' ? `Import ${j.file} into` : 'Export'} ${j.db}`,
     state: j.state,
     text: [
-      { running: j.step || 'Starting', done: 'Finished', failed: 'Failed', stopped: 'Stopped', lost: 'Ended without a result, for example because the server was restarted' }[j.state],
+      j.state === 'running' ? j.step || 'Starting' : STATE[j.state],
       part !== undefined ? `${Math.floor(part * 100)}% of the file read` : '',
       j.action === 'export' && j.outSize !== undefined ? size(j.outSize) : j.size ? size(j.size) : '',
       clock(j.seconds),

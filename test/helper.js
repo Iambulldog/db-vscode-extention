@@ -49,7 +49,8 @@ const vscode = {
       return (ui.panel = p);
     },
   },
-  workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
+  workspace: { onDidChangeConfiguration: () => ({ dispose() {} }),
+    getConfiguration: () => ({ get: (_k, d) => d }) },
   commands: { executeCommand() {} },
 };
 const original = M._load;

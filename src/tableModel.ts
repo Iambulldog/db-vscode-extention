@@ -23,8 +23,33 @@ export interface ColumnModel {
   collation: string;
   comment: string;
   invisible: boolean;
+  /** PostgreSQL: ALWAYS or BY DEFAULT for an identity column */
+  identity?: string;
+  /** PostgreSQL: the type to create it with when its numbers come from a sequence of its own */
+  serial?: string;
   /** why this column cannot be changed here (it uses an option this editor would lose) */
   locked?: string;
+}
+
+export type ItemKind = 'index' | 'unique' | 'fulltext' | 'spatial' | 'fk' | 'check' | 'exclude';
+export const ACTIONS = ['NO ACTION', 'RESTRICT', 'CASCADE', 'SET NULL', 'SET DEFAULT'] as const;
+
+/** An index, foreign key or check. Unique indexes of one column belong to the column (UQ) and are not listed. */
+export interface Item {
+  /** name in the database now; undefined for one that is being added */
+  orig?: string;
+  name: string;
+  kind: ItemKind;
+  /** how the server writes it */
+  def?: string;
+  /** for one that is added in the page */
+  columns?: string[];
+  ref?: string;
+  refColumns?: string[];
+  onDelete?: string;
+  onUpdate?: string;
+  /** PostgreSQL: a plain index, not a constraint */
+  plain?: boolean;
 }
 
 export interface TableModel {
@@ -34,6 +59,8 @@ export interface TableModel {
   collation: string;
   comment: string;
   columns: ColumnModel[];
+  /** undefined: leave them as they are */
+  items?: Item[];
 }
 
 export interface LoadedTable {
@@ -56,7 +83,7 @@ const isText = (type: string) => /^(char|varchar|tinytext|text|mediumtext|longte
 const isNumber = (type: string) => /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|dec|numeric|fixed|float|double|real)\b/i.test(type);
 
 /** Words, quoted text, (groups) and version comments of one column line. undefined when the text is not balanced. */
-function tokens(text: string): string[] | undefined {
+export function tokens(text: string): string[] | undefined {
   const out: string[] = [];
   let i = 0;
   const quoted = (from: number): number => {
@@ -194,6 +221,7 @@ export function parseTable(
   let pkPrefix = false;
   const unique: Record<string, string[]> = {};
   const indexNames: string[] = [];
+  const items: Item[] = [];
   for (const raw of ddl.split('\n').slice(1)) {
     if (/^\)/.test(raw)) break;
     const line = raw.trim().replace(/,$/, '');
@@ -209,12 +237,17 @@ export function parseTable(
       columns.push(c);
       continue;
     }
+    const con = /^CONSTRAINT\s+`((?:[^`]|``)+)`\s+(FOREIGN KEY|CHECK)\b/i.exec(line);
+    if (con) {
+      const n = con[1].replace(/``/g, '`');
+      items.push({ orig: n, name: n, kind: /^C/i.test(con[2]) ? 'check' : 'fk', def: line });
+      continue;
+    }
     const idx = /^(PRIMARY|UNIQUE|FULLTEXT|SPATIAL)?\s*KEY\s*(?:`((?:[^`]|``)+)`)?\s*(\([\s\S]*)$/i.exec(line);
     if (!idx) continue;
     const name = idx[2]?.replace(/``/g, '`');
     if (name) indexNames.push(name);
     const kind = (idx[1] ?? '').toUpperCase();
-    if (kind !== 'PRIMARY' && kind !== 'UNIQUE') continue;
     const group = tokens(idx[3])?.[0] ?? '()';
     const inner = group.slice(1, -1);
     const names = [...inner.matchAll(/`((?:[^`]|``)+)`/g)].map((m) => m[1].replace(/``/g, '`'));
@@ -222,7 +255,8 @@ export function parseTable(
     if (kind === 'PRIMARY') {
       pk = names;
       pkPrefix = !plain;
-    } else if (names.length === 1 && plain && name) (unique[names[0]] ??= []).push(name);
+    } else if (kind === 'UNIQUE' && names.length === 1 && plain && name) (unique[names[0]] ??= []).push(name);
+    else if (name) items.push({ orig: name, name, kind: kind ? (kind.toLowerCase() as ItemKind) : 'index', def: line });
   }
   if (!columns.length) throw new Error('The structure of this table could not be read.');
   // a wrongly read column list would produce a wrong ALTER, so both sources must agree
@@ -233,7 +267,7 @@ export function parseTable(
     c.pk = pk.includes(c.name);
     c.uq = !!unique[c.name]?.length;
   }
-  return { model: { ...table, columns }, pk, pkPrefix, unique, indexNames, ddl };
+  return { model: { ...table, columns, items }, pk, pkPrefix, unique, indexNames, ddl };
 }
 
 const bad = (c: { name: string }, why: string) => new Error(`Column "${c.name}": ${why}`);
@@ -329,13 +363,48 @@ function longestIncreasing(seq: number[]): Set<number> {
 }
 
 const NAME_BAD = /[\u0000-\u001f\u007f]/;
-function checkName(what: string, n: string) {
+export function checkName(what: string, n: string) {
   if (!n.trim()) throw new Error(`${what} needs a name.`);
   if (n.length > 64) throw new Error(`${what} "${n.slice(0, 20)}…" is longer than 64 characters.`);
   if (NAME_BAD.test(n) || n !== n.trimEnd()) throw new Error(`${what} "${n.slice(0, 40)}" has a line break, a control character or a space at the end.`);
 }
 
 const FIELDS = ['name', 'type', 'nn', 'unsigned', 'zerofill', 'ai', 'generated', 'def', 'charset', 'collation', 'comment', 'invisible'] as const;
+
+/** What is added must be complete, use columns of the table and have a free name. Returns the items with their names. */
+export function newItems(want: TableModel, taken: Set<string>, table: string, most: number): Item[] {
+  const out: Item[] = [];
+  for (const x of want.items ?? []) {
+    if (x.orig !== undefined || x.def !== undefined) continue;
+    const what = x.kind === 'fk' ? 'foreign key' : 'index';
+    const label = x.name.trim() ? `${what} "${x.name.trim().slice(0, 60)}"` : `new ${what}`;
+    const columns = x.columns ?? [];
+    const refColumns = x.refColumns ?? [];
+    if (!columns.length) throw new Error(`Choose the columns of the ${label}.`);
+    if (new Set(columns).size !== columns.length) throw new Error(`The ${label} names a column twice.`);
+    const strange = columns.find((c) => !want.columns.some((w) => w.name === c));
+    if (strange !== undefined) throw new Error(`The ${label} uses column "${strange.slice(0, 60)}", which is not in the table.`);
+    if (x.kind === 'fk') {
+      if (!x.ref) throw new Error(`Choose the table that the ${label} refers to.`);
+      if (refColumns.length !== columns.length) throw new Error(`The ${label} needs as many referenced columns as columns (${columns.length}).`);
+      for (const a of [x.onDelete, x.onUpdate]) if (a && !(ACTIONS as readonly string[]).includes(a)) throw new Error('The page sent an unexpected value.');
+    }
+    let name = x.name.trim();
+    if (name) {
+      checkName(what === 'index' ? 'An index' : 'A foreign key', name);
+      if (taken.has(name.toLowerCase())) throw new Error(`The name "${name}" is already used in this table. To replace it, delete the old one and press Apply first.`);
+    } else {
+      const base = `${x.kind === 'fk' ? 'fk' : x.kind === 'unique' ? 'uq' : 'idx'}_${table}_${columns.join('_')}`.replace(/[^\p{L}\p{N}_]/gu, '_').slice(0, most - 4);
+      name = base;
+      for (let i = 2; taken.has(name.toLowerCase()); i++) name = `${base}_${i}`;
+    }
+    taken.add(name.toLowerCase());
+    out.push({ ...x, name, columns, refColumns });
+  }
+  return out;
+}
+
+const KEYWORD: Partial<Record<ItemKind, string>> = { index: 'INDEX', unique: 'UNIQUE INDEX', fulltext: 'FULLTEXT INDEX', spatial: 'SPATIAL INDEX' };
 
 export interface AlterPlan {
   /** undefined when nothing changed */
@@ -368,9 +437,15 @@ export function buildAlter(db: string, was: LoadedTable, want: TableModel): Alte
   const dropped = was.model.columns.filter((c) => !origs.has(c.orig!)).map((c) => c.orig!);
   for (const d of dropped) clauses.push(`DROP COLUMN ${ident(d)}`);
 
+  // indexes, foreign keys and checks: a foreign key goes first, it may need the index
+  const items = was.model.items ?? [];
+  const keeps = new Set((want.items ?? items).filter((x) => x.orig !== undefined).map((x) => x.orig!));
+  const going = items.filter((x) => !keeps.has(x.orig!)).sort((a, b) => Number(b.kind === 'fk') - Number(a.kind === 'fk'));
+  for (const x of going) clauses.push(`DROP ${x.kind === 'fk' ? 'FOREIGN KEY' : x.kind === 'check' ? 'CONSTRAINT' : 'INDEX'} ${ident(x.orig!)}`);
+
   // unique indexes that go away
   const added: string[] = [];
-  const taken = new Set(was.indexNames.map((n) => n.toLowerCase()));
+  const taken = new Set([...was.indexNames, ...items.map((x) => x.name)].map((n) => n.toLowerCase()));
   for (const c of cols) {
     const before = c.orig !== undefined && old.get(c.orig)!.uq;
     if (before && !c.uq) for (const n of was.unique[c.orig!] ?? []) clauses.push(`DROP INDEX ${ident(n)}`);
@@ -412,6 +487,13 @@ export function buildAlter(db: string, was: LoadedTable, want: TableModel): Alte
     clauses.push((c.name === o.name ? 'MODIFY COLUMN ' : `CHANGE COLUMN ${ident(c.orig)} `) + def + (moved ? ' ' + place : ''));
   }
   clauses.push(...added);
+  for (const x of want.items ?? []) if (x.orig === undefined && x.def !== undefined) clauses.push(`ADD ${x.def}`);
+  for (const x of newItems(want, taken, want.name, 64)) {
+    const list = x.columns!.map(ident).join(', ');
+    if (x.kind === 'fk') clauses.push(`ADD CONSTRAINT ${ident(x.name)} FOREIGN KEY (${list}) REFERENCES ${ident(x.ref!)} (${x.refColumns!.map(ident).join(', ')})${x.onDelete ? ` ON DELETE ${x.onDelete}` : ''}${x.onUpdate ? ` ON UPDATE ${x.onUpdate}` : ''}`);
+    else if (KEYWORD[x.kind]) clauses.push(`ADD ${KEYWORD[x.kind]} ${ident(x.name)} (${list})`);
+    else throw new Error('The page sent an unexpected value.');
+  }
 
   const opt = (v: string, what: string) => {
     if (!/^\w+$/.test(v)) throw new Error(`"${v.slice(0, 40)}" is not a valid ${what}.`);
@@ -438,7 +520,18 @@ export function readModel(x: unknown): TableModel {
     return v;
   };
   if (!o || !Array.isArray(o.columns) || o.columns.length > 5000) throw new Error('The page sent an unexpected value.');
+  const names = (v: unknown) => {
+    if (!Array.isArray(v) || v.length > 100) throw new Error('The page sent an unexpected value.');
+    return v.map(s);
+  };
+  if (o.items !== undefined && (!Array.isArray(o.items) || o.items.length > 5000)) throw new Error('The page sent an unexpected value.');
   return {
+    // `def` is only for what the server wrote, so the page cannot send it
+    items: (o.items as Record<string, unknown>[] | undefined)?.map((i): Item => {
+      if (i.orig !== undefined) return { orig: s(i.orig), name: s(i.orig), kind: 'index' };
+      if (!['index', 'unique', 'fulltext', 'spatial', 'fk'].includes(i.kind as string)) throw new Error('The page sent an unexpected value.');
+      return { name: s(i.name), kind: i.kind as ItemKind, columns: names(i.columns), ref: i.ref ? s(i.ref) : undefined, refColumns: names(i.refColumns ?? []), onDelete: i.onDelete ? s(i.onDelete) : undefined, onUpdate: i.onUpdate ? s(i.onUpdate) : undefined };
+    }),
     name: s(o.name), engine: s(o.engine), charset: s(o.charset), collation: s(o.collation), comment: s(o.comment),
     columns: (o.columns as Record<string, unknown>[]).map((c) => ({
       orig: c.orig === undefined ? undefined : s(c.orig),

@@ -5,7 +5,7 @@ import { DeadlineError, withDeadline } from './batch';
 import { Driver, DriverPool } from './drivers';
 import { PgNode, pgChildren } from './pgTree';
 import { groupKeys } from './redisKeys';
-import { rank } from './treeSearch';
+import { SEARCH, rank } from './treeSearch';
 import { ConnectionConfig, TYPE_LABELS } from './types';
 
 export type NodeKind = 'group' | 'connection' | 'database' | 'table' | 'keyGroup' | 'databases' | 'pg' | 'empty' | 'column' | 'error' | 'search';
@@ -123,7 +123,7 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode>, vscode.T
 
   private searchRow(scope: string, level: string, fit: number, all: number, at?: DbNode, place?: string): DbNode {
     const text = this.filterOf(scope);
-    return { kind: 'search', scope, level, place, connectionId: at?.connectionId, database: at?.database, label: text || `Search ${level}…`, detail: text ? `${fit} of ${all} ${level}` : undefined };
+    return { kind: 'search', scope, level, place, connectionId: at?.connectionId, database: at?.database, label: text || SEARCH[level], detail: text ? `${fit} of ${all} ${level}` : undefined };
   }
 
   /** A list with its search row, and only what fits. A list of one has nothing to search. */
@@ -240,7 +240,7 @@ export class DbTreeProvider implements vscode.TreeDataProvider<DbNode>, vscode.T
         item.id = `search:${n.scope}`;
         item.iconPath = new vscode.ThemeIcon(n.detail ? 'filter-filled' : 'search', n.detail ? new vscode.ThemeColor('charts.blue') : undefined);
         item.description = n.detail;
-        item.tooltip = `Search ${n.level}${n.place ? ` in ${n.place}` : ''}`;
+        item.tooltip = `${SEARCH[n.level ?? '']}${n.place ? ` in ${n.place}` : ''}`;
         item.contextValue = n.detail ? 'searching' : 'search';
         item.command = { command: 'dbConnect.filterRows', title: 'Search', arguments: [n] };
         break;

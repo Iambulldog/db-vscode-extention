@@ -42,14 +42,21 @@ Changing the **Server Type** tab in the connect form switches the default port a
 - **Database choice before running:** if a query file has no database selected, the extension asks you to pick one first.
 - **Database changes inside a script:** a `USE other_db` (MySQL/MariaDB, SQL Server) or `SELECT n` (Redis) line changes the database for the rest of that run only. The next run starts from the database the window was opened with.
 - **Inspector** (ℹ icon on a database or table): tabs with details, columns, indexes, triggers, views, routines, grants, foreign keys, partitions and DDL. All tabs on MySQL/MariaDB; no Events or DDL on PostgreSQL; a short version on SQL Server and Oracle. Row counts are estimates on MySQL and PostgreSQL, so large tables open quickly.
-- **Table and schema editor** (🔧 icon, MySQL/MariaDB): change columns, types, keys, defaults, order, comments and table options in a form. The `ALTER TABLE` statement is shown before you confirm it. A column that uses an option the form cannot keep is locked, and nothing runs if the table changed after you opened it. Foreign keys and indexes over several columns are not edited here.
-- **Alter Table script** (🔧 icon, PostgreSQL, SQL Server, Oracle): opens a new SQL file with commented example statements. Nothing runs until you remove the `--`, select the statement and press **Cmd+Enter**.
+- **Table editor** (🔧 icon, MySQL, MariaDB, PostgreSQL): change columns, types, keys, defaults, comments, indexes and foreign keys in a form; on MySQL and MariaDB also the order of columns and the table and schema options. The SQL is shown before you confirm it. A column that uses an option the form cannot keep is locked, and nothing runs if the table changed after you opened it. On PostgreSQL everything is saved together or not at all. An existing index or foreign key can only be deleted; to change one, delete it, press **Apply**, and add it again.
+- **Explain Query** (graph button of the editor, MySQL, MariaDB, PostgreSQL): see [Why a query is slow](#why-a-query-is-slow).
+- **Compare two databases** (right-click a database): see [Comparing two databases](#comparing-two-databases).
+- **Export and import connections:** **Export Connections…** in the **…** menu above the sidebar writes the ones you choose to a file, and **Import Connections…** adds them on another computer. The file holds addresses and user names but never passwords; type those afterwards with **Edit Connection**. Importing changes nothing that is already there.
+- **Alter Table script** (🔧 icon, SQL Server, Oracle): opens a new SQL file with commented example statements. Nothing runs until you remove the `--`, select the statement and press **Cmd+Enter**.
 - **Redis keys** (click a key, or ℹ on a database): browse keys as a tree, filter by name or type, add, edit, rename and delete keys and entries, and set a time limit. Deleting a group deletes the keys listed in it, after you confirm. Binary values are read-only.
 - **MongoDB documents** (click a collection): filter, sort and page through documents; add, edit, clone and delete them; update or delete everything that matches a filter; export to JSON. Further tabs run an aggregation, analyze the schema, and manage indexes and the validation rule. Number types (Int32, Long, Double) are kept when you save.
 - **Copy Name** (right-click a table): copies the table name.
 - **Edit table data:** see [Editing rows](#editing-rows).
 - **Action Output** panel: see [Action Output](#action-output).
 - **Update check:** on startup the extension checks GitHub Releases for a newer version (see [Updates](#updates)).
+
+## Language
+
+DB Connect speaks English and Thai (ภาษาไทย). Choose **DB Connect: Language / ภาษา…** in the `…` menu of the sidebar or in the Command Palette, then reload the window. Menus, pages and messages change. Names and values of your databases, SQL, the answers of the server and some technical words stay as they are.
 
 ## Protecting real data
 
@@ -59,6 +66,23 @@ Two choices in the connect form, under **Safety**:
 - **Read-only** refuses every change: in queries, tables, imports, the Redis and MongoDB browsers, and Server Jobs imports. On MySQL, MariaDB, PostgreSQL and Oracle the server is also asked for a read-only transaction, so a function that writes is refused too. On SQL Server, MongoDB and Redis only DB Connect checks the statement.
 
 Both are a safety net against mistakes. For real protection, use a database user that may only read.
+
+## Why a query is slow
+
+Put the cursor in a statement (or select it) and press the graph button beside Run. The page lists the steps of the server, the deepest ones first to run, with the table, the index and the number of rows it expects.
+
+- **⚠** marks what usually costs time: a large table that is read from start to end, sorting on disk, a join without an index, or old statistics.
+- This does not run the statement, so it is safe for `UPDATE` and `DELETE` too.
+- **Run and measure** runs the query and shows the rows and times that really came. It is offered only for statements that read, in a read-only transaction, and stops after a minute. MySQL needs version 8.0.18 for it.
+
+## Comparing two databases
+
+Right-click a database, choose **Compare Structure With…**, then the connection and the database to compare with. Both must be of the same kind (MySQL, MariaDB or PostgreSQL).
+
+- The list shows tables that are missing, extra or different, and what differs. **Swap** turns the direction around.
+- **Open script** puts the SQL for the ticked tables in an editor. Nothing runs by itself: read it, make a backup, then run it yourself.
+- Whatever would delete a table, column, index or key that exists only in the second database is written as a comment. An index or key that has the same name but is different is replaced.
+- Only tables are compared, not views, functions, triggers, user types or rows. A column type that changes can fail or lose detail if the rows do not fit.
 
 ## Sessions and running queries
 
@@ -352,6 +376,8 @@ npx @vscode/vsce package
 
 Press **F5** in VS Code to start an Extension Development Host with the extension loaded.
 
+Texts of other languages are in `i18n/<language>.json`, as `"English": "translation"`, and are put in when the extension is packed. A text that is missing there stays English. Run `npm run menus` after a change of a command or a menu.
+
 ## Updates
 
 On startup the extension checks GitHub Releases and offers **Update now** when a newer `.vsix` exists.
@@ -366,6 +392,7 @@ To publish an update: bump `version` in `package.json`, build the `.vsix`, and c
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `dbConnect.pageSize` | `100` | Rows loaded when opening a table |
+| `dbConnect.language` | `en` | `en` English, `th` Thai. Reload the window after a change |
 | `dbConnect.checkForUpdates` | `true` | Check GitHub Releases on startup |
 
 ## License

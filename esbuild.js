@@ -1,7 +1,7 @@
 // Puts the extension and the libraries it uses in one file, and their licences next to it. Run after tsc.
 const fs = require('fs');
 const path = require('path');
-const { buildSync } = require('esbuild');
+const { build, buildSync } = require('esbuild');
 
 const options = {
   bundle: true,
@@ -21,7 +21,44 @@ if (require.main !== module) return;
 
 process.chdir(__dirname);
 fs.rmSync('dist', { recursive: true, force: true });
-const { metafile } = buildSync({ ...options, entryPoints: ['out/extension.js'], outfile: 'dist/extension.js' });
+
+// One file for each language with the texts already in it, and one with the libraries, which they share.
+const { translate } = require('./i18n/translate');
+const { builtinModules } = require('module');
+const languages = ['en', ...fs.readdirSync('i18n').filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5))];
+/** properties whose names are the titles of tabs */
+const TABS = { inspect: ['Info', 'Tables', 'Columns'], mongoView: ['Documents', 'Validation'] };
+const libraries = new Set();
+const app = (language) => {
+  const texts = language === 'en' ? undefined : JSON.parse(fs.readFileSync(`i18n/${language}.json`, 'utf8'));
+  return {
+    name: 'app',
+    setup(b) {
+      b.onResolve({ filter: /^[^./]/ }, ({ path: name, kind }) => {
+        if (kind === 'entry-point' || name === 'vscode' || name.startsWith('node:') || builtinModules.includes(name)) return undefined;
+        libraries.add(name);
+        return { path: name, namespace: 'library' };
+      });
+      b.onResolve({ filter: /^\.\/libs\.js$/, namespace: 'library' }, () => ({ path: './libs.js', external: true }));
+      b.onLoad({ filter: /.*/, namespace: 'library' }, ({ path: name }) => ({ contents: `module.exports = require('./libs.js')[${JSON.stringify(name)}];` }));
+      if (texts) {
+        b.onLoad({ filter: /[\\/]out[\\/][^\\/]+\.js$/ }, ({ path: file }) => {
+          const name = path.basename(file, '.js');
+          return { contents: translate(fs.readFileSync(file, 'utf8'), (key) => texts[`${name}|${key}`] ?? texts[key], TABS[name]).replace(/<html lang="en">/g, `<html lang="${language}">`) };
+        });
+      }
+    },
+  };
+};
+const pack = async () => {
+await Promise.all(languages.map((l) => build({ ...options, charset: 'utf8', entryPoints: ['out/extension.js'], outfile: `dist/app.${l}.js`, plugins: [app(l)] })));
+const { metafile } = buildSync({
+  ...options, outfile: 'dist/libs.js',
+  stdin: { resolveDir: __dirname, contents: `module.exports = { ${[...libraries].sort().map((l) => `get ${JSON.stringify(l)}() { return require(${JSON.stringify(l)}); }`).join(', ')} };` },
+});
+fs.writeFileSync('dist/extension.js', `const language = require('vscode').workspace.getConfiguration('dbConnect').get('language');
+module.exports = ${languages.slice(1).map((l) => `language === '${l}' ? require('./app.${l}.js') : `).join('')}require('./app.en.js');
+`);
 
 const MIT = (who) => `Copyright (c) ${who}
 
@@ -47,4 +84,7 @@ for (const [dir, p] of packages) {
   text.add(`${p.name} ${p.version}\nLicence: ${typeof p.license === 'string' ? p.license : JSON.stringify(p.license ?? p.licenses)}${author ? `\nAuthor: ${author}` : ''}\n\n${texts.join('\n\n')}`);
 }
 fs.writeFileSync('dist/THIRD_PARTY_LICENSES.txt', `DB Connect contains these libraries.\n\n${[...text].sort().join(`\n\n${'='.repeat(80)}\n\n`)}\n`);
-console.log(`dist/extension.js: ${(fs.statSync('dist/extension.js').size / 1048576).toFixed(1)} MB, ${text.size} libraries${missing.length ? `; no licence file: ${missing.join(', ')}` : ''}`);
+const size = fs.readdirSync('dist').filter((f) => f.endsWith('.js')).reduce((n, f) => n + fs.statSync(`dist/${f}`).size, 0);
+console.log(`dist: ${(size / 1048576).toFixed(1)} MB, languages ${languages.join(', ')}, ${text.size} libraries${missing.length ? `; no licence file: ${missing.join(', ')}` : ''}`);
+};
+pack().catch((e) => { console.error(e); process.exit(1); });

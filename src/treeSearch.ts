@@ -1,6 +1,9 @@
 import * as vscode from 'vscode';
 import type { DbNode, DbTreeProvider } from './treeProvider';
 
+/** what the search row of each level says */
+export const SEARCH: Record<string, string> = { connections: 'Search connections…', databases: 'Search databases…', tables: 'Search tables…' };
+
 export interface Found extends vscode.QuickPickItem {
   node: DbNode;
 }
@@ -66,7 +69,7 @@ async function go(tree: DbTreeProvider, view: vscode.TreeView<DbNode>, n: DbNode
 export function filterRows(tree: DbTreeProvider, view: vscode.TreeView<DbNode>, row: DbNode) {
   const scope = row.scope!;
   const box = vscode.window.createInputBox();
-  box.title = `Search ${row.level}${row.place ? ` in ${row.place}` : ''}`;
+  box.title = `${SEARCH[row.level ?? '']}${row.place ? ` in ${row.place}` : ''}`;
   box.placeholder = 'Type a name. The sidebar shows what fits.';
   box.prompt = 'Enter opens the first one. The list stays filtered until you press ✕ on its row.';
   box.value = tree.filterOf(scope);

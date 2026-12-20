@@ -346,7 +346,7 @@ const draw = () => {
   picks();
   $('grid').hidden = !list.length; $('more').hidden = !next || running; $('all').hidden = $('more').hidden || list.length >= 10000;
   const filtered = range && (range.find || range.op || range.changed);
-  $('count').textContent = !range ? '' : (list.length ? list.length + (next ? ' or more' : '') + ' change(s)' : 'No changes were found') + (filtered ? ' that fit the filters' : '') + (list.length ? ', oldest first. A blue line separates transactions.' : next ? ' so far. Press Show more to go on.' : '. Try a longer time' + (filtered ? (range.changed && range.find ? ', untick "Only when it changed",' : '') + ' or clear the filters.' : '.'));
+  $('count').textContent = !range ? '' : (list.length ? list.length + (next ? ' or more' : '') + ' change(s)' : 'No changes were found') + (filtered ? ' that fit the filters' : '') + (list.length ? ', oldest first. A blue line separates transactions.' : next ? ' so far. Press Show more to go on.' : (filtered ? '. Try a longer time' + (range.changed && range.find ? ', untick "Only when it changed",' : '') + ' or clear the filters.' : '. Try a longer time.'));
 };
 const busy = (on) => { running = on; $('stop').hidden = !on || DATA.pg; if (on) { $('error').hidden = true; $('more').hidden = $('all').hidden = true; $('count').textContent = 'Reading…'; } };
 const problem = (text) => { $('error').textContent = text; $('error').hidden = false; };

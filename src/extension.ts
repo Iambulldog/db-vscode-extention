@@ -1,7 +1,10 @@
 import * as vscode from 'vscode';
+import { readFile, stat, writeFile } from 'fs/promises';
+import { homedir } from 'os';
+import { join } from 'path';
 import { openConnectionForm } from './connectionForm';
 import { ConnectionStore } from './connectionStore';
-import { ConnectionConfig, QueryResult, nameOf } from './types';
+import { ConnectionConfig, QueryResult, TYPE_LABELS, nameOf } from './types';
 import { BatchError, DriverPool, RowUpdate, Run } from './drivers';
 import { effectOf } from './guard';
 import { QueryHistory, SavedQuery } from './history';
@@ -22,6 +25,11 @@ import { ForeignKey, foreignKeys, followSql } from './foreignKeys';
 import { hasProcesses } from './processes';
 import { openHistory } from './historyView';
 import { filterRows, searchTree } from './treeSearch';
+import { canCompare } from './compare';
+import { openCompare } from './compareView';
+import { MAX_FILE, readConnections, sameConnection, writeConnections } from './connectionShare';
+import { noPlan } from './explain';
+import { openExplain } from './explainView';
 import { hasLog } from './logStatus';
 import { openLogStatus } from './logView';
 import { openProcesses } from './processView';
@@ -32,6 +40,7 @@ import { checkForUpdates } from './updater';
 import { DbNode, DbTreeProvider } from './treeProvider';
 
 const QUERY_LANGS = ['sql', 'dbconnect-mongo', 'dbconnect-redis'];
+const LANGUAGES = [{ id: 'en', label: 'English' }, { id: 'th', label: 'ไทย' }];
 const ActionLogViewId = 'dbConnect.actionOutput';
 
 /** Turn the text typed in a grid cell back into the type of the value it replaces. */
@@ -316,7 +325,7 @@ export function activate(ctx: vscode.ExtensionContext) {
               if (run.stopped) break;
               current = block.result?.database ?? switchedTo(cfg.type, sql) ?? current;
             } catch (e) {
-              const text = run.stopped && !/^Stopped by you/.test((e as Error).message) ? `Stopped by you. ${(e as Error).message}` : (e as Error).message;
+              const text = run.stopped && !(e as Error).message.startsWith('Stopped by you.') ? `Stopped by you. ${(e as Error).message}` : (e as Error).message;
               blocks.push({ sql, error: text });
               actionLog.log(sql, text, Date.now() - t0, false);
               break;
@@ -1001,7 +1010,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         return undefined;
       });
       if (!driver) return;
-      if (isMy(cfg.type) && n.database !== undefined) {
+      if ((isMy(cfg.type) || cfg.type === 'postgres') && n.database !== undefined) {
         await openTableEditor(host, cfg, { connectionId: cfg.id, database: n.database, table: n.table });
         return;
       }
@@ -1032,6 +1041,109 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (!(await ensureDatabase(target))) return;
       await history.add({ ...queryOf(ed), sql: text });
       await runSql(target, sqls, 'Query Result');
+    }),
+    vscode.commands.registerCommand('dbConnect.explain', async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed || ed.document.languageId !== 'sql') return void vscode.window.showInformationMessage('Open a SQL query first.');
+      const key = ed.document.uri.toString();
+      let target = targets.get(key);
+      if (!target) {
+        target = await pickTarget();
+        if (!target) return;
+        targets.set(key, target);
+        updateStatus();
+      }
+      const type = store.get(target.connectionId)?.type;
+      if (!type) return;
+      const text = ed.document.getText();
+      const chosen = ed.selection.isEmpty ? undefined : splitSql(ed.document.getText(ed.selection), type);
+      if (chosen && chosen.length > 1) return void vscode.window.showInformationMessage('Select one statement to explain.');
+      // without a selection: the statement that the cursor is in
+      const sql = chosen ? chosen[0] : statementAt(text, type, ed.document.offsetAt(ed.selection.active));
+      if (!sql) return;
+      const why = noPlan(type, sql);
+      if (why) return void vscode.window.showInformationMessage(why);
+      if (!(await ensureDatabase(target))) return;
+      const cfg = store.get(target.connectionId);
+      if (cfg) openExplain(host, cfg, target.database ?? cfg.database ?? '', sql);
+    }),
+    vscode.commands.registerCommand('dbConnect.compare', async (n?: DbNode) => {
+      const cfg = n?.connectionId ? store.get(n.connectionId) : undefined;
+      if (!cfg || n?.database === undefined) return;
+      if (!canCompare(cfg.type)) return void vscode.window.showInformationMessage('The structure can be compared for MySQL, MariaDB and PostgreSQL.');
+      const same = store.list().filter((c) => c.type === cfg.type);
+      const pick = same.length < 2 ? { c: cfg } : await vscode.window.showQuickPick(
+        [cfg, ...same.filter((c) => c.id !== cfg.id)].map((c) => ({ label: nameOf(c), description: c.id === cfg.id ? 'this connection' : `${c.username}@${c.host}:${c.port}`, c })),
+        { placeHolder: `Compare "${n.database}" with a database of which connection?` });
+      const full = pick && (await store.getWithPassword(pick.c.id));
+      if (!full) return;
+      let names: string[];
+      try {
+        names = full.database ? [full.database] : await (await getDriver(full, 'read')).databases();
+      } catch {
+        return void vscode.window.showErrorMessage('Could not connect. See Action Output for details.');
+      }
+      names = names.filter((d) => !(full.id === cfg.id && d === n.database) && !/^(information_schema|performance_schema|sys|mysql)$/i.test(d));
+      if (!names.length) return void vscode.window.showInformationMessage('There is no other database to compare with on this connection.');
+      const database = await vscode.window.showQuickPick(names, { placeHolder: `Compare "${n.database}" with which database?` });
+      if (database) openCompare(host, { cfg, database: n.database }, { cfg: full, database });
+    }),
+    // the same commands with titles in another language; the menus choose by the setting
+    ...((ctx.extension.packageJSON.contributes?.commands ?? []) as { command: string }[])
+      .map((c) => /^(dbConnect\.\w+)\.\w+$/.exec(c.command))
+      .filter((m) => !!m)
+      .map(([id, base]) => vscode.commands.registerCommand(id, (...a: unknown[]) => vscode.commands.executeCommand(base, ...a))),
+    vscode.commands.registerCommand('dbConnect.language', async () => {
+      const now = vscode.workspace.getConfiguration('dbConnect').get<string>('language', 'en');
+      const pick = await vscode.window.showQuickPick(
+        LANGUAGES.map((l) => ({ ...l, description: l.id === now ? '✓' : '' })), { placeHolder: 'Language of DB Connect / ภาษาของ DB Connect' });
+      if (pick && pick.id !== now) await vscode.workspace.getConfiguration('dbConnect').update('language', pick.id, vscode.ConfigurationTarget.Global);
+    }),
+    vscode.workspace.onDidChangeConfiguration(async (e) => {
+      if (!e.affectsConfiguration('dbConnect.language')) return;
+      const thai = vscode.workspace.getConfiguration('dbConnect').get('language') === 'th';
+      const button = thai ? 'โหลดหน้าต่างใหม่' : 'Reload window';
+      const text = thai ? 'โหลดหน้าต่างใหม่เพื่อใช้ DB Connect ภาษาไทย บันทึก query ที่เปิดอยู่ก่อน' : 'Reload the window to use DB Connect in English. Save your open queries first.';
+      if ((await vscode.window.showInformationMessage(text, button)) === button) void vscode.commands.executeCommand('workbench.action.reloadWindow');
+    }),
+    vscode.commands.registerCommand('dbConnect.exportConnections', async () => {
+      const list = store.list();
+      if (!list.length) return void vscode.window.showInformationMessage('There are no connections to export.');
+      const pick = await vscode.window.showQuickPick(
+        list.map((c) => ({ label: c.name, description: [TYPE_LABELS[c.type], `${c.username ? c.username + '@' : ''}${c.host}:${c.port}`, c.group].filter(Boolean).join(' · '), picked: true, c })),
+        { canPickMany: true, title: 'Export connections. Passwords are not included; addresses and user names are.', placeHolder: 'Choose the connections for the file' });
+      if (!pick?.length) return;
+      const uri = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.file(join(homedir(), 'db-connections.json')), filters: { JSON: ['json'] }, title: 'Export connections' });
+      if (!uri) return;
+      try {
+        await writeFile(uri.fsPath, writeConnections(pick.map((p) => p.c)), { mode: 0o600 });
+        void vscode.window.showInformationMessage(`${pick.length} connection(s) exported without passwords.`);
+      } catch (e) {
+        void vscode.window.showErrorMessage(`The file could not be written. ${(e as Error).message}`);
+      }
+    }),
+    vscode.commands.registerCommand('dbConnect.importConnections', async () => {
+      const uri = (await vscode.window.showOpenDialog({ filters: { JSON: ['json'] }, title: 'Import connections' }))?.[0];
+      if (!uri) return;
+      try {
+        if ((await stat(uri.fsPath)).size > MAX_FILE) throw new Error('This file is too large to hold connections.');
+        const { list, skipped } = readConnections(await readFile(uri.fsPath, 'utf8'));
+        const left = skipped ? ` ${skipped} could not be read and are left out.` : '';
+        if (!list.length) throw new Error(`There is no connection to import.${left}`);
+        const now = store.list();
+        const known = (c: ConnectionConfig) => now.some((x) => sameConnection(x, c));
+        const pick = await vscode.window.showQuickPick(
+          list.map((c) => ({
+            label: nameOf(c), picked: !known(c), c,
+            description: [known(c) && 'already here', TYPE_LABELS[c.type], `${c.username ? c.username + '@' : ''}${c.container ?? c.host}:${c.port}`, c.ssh?.enabled && `SSH ${c.ssh.host}`, c.ssl && c.sslAllowSelfSigned && 'certificate not checked', c.group].filter(Boolean).join(' · '),
+          })),
+          { canPickMany: true, title: `Import connections.${left}`, placeHolder: 'Choose the connections to add. Nothing that is here is changed.' });
+        if (!pick?.length) return;
+        for (const p of pick) await store.save(p.c);
+        void vscode.window.showInformationMessage(`${pick.length} connection(s) added. The file holds no passwords: use Edit Connection (✎) to type them.`);
+      } catch (e) {
+        void vscode.window.showErrorMessage(`Nothing was imported. ${(e as Error).message}`);
+      }
     }),
     vscode.commands.registerCommand('dbConnect.stopQuery', stopQuery),
     vscode.commands.registerCommand('dbConnect.queryHistory', async () => openSaved(await history.pick(false))),
@@ -1079,6 +1191,12 @@ const WORD = /[\w$\u0080-\uffff]/;
 export function splitSql(text: string, type?: ConnectionConfig['type']): string[] {
   if (type === 'redis') return text.split(/\r\n|\n|\r/).map((l) => l.trim()).filter(Boolean);
   return splitAt(text, type).map((p) => p.sql);
+}
+
+/** The statement that this place of the text belongs to; behind the last one, the last one. */
+export function statementAt(text: string, type: ConnectionConfig['type'], at: number): string | undefined {
+  const list = splitAt(text, type);
+  return (list.find((p) => at <= p.end) ?? list[list.length - 1])?.sql;
 }
 
 /** The same, with the end of each statement in `text`. `fresh`: the text starts at the beginning of a line. */

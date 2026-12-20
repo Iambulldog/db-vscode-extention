@@ -3,6 +3,7 @@
 .gitignore
 src/**
 out/**
+i18n/**
 test/**
 tools/**
 node_modules/**

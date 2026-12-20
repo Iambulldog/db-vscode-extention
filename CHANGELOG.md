@@ -2,6 +2,16 @@
 
 All notable changes to DB Connect are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - Unreleased
+
+### Added
+- **Thai language (ภาษาไทย):** choose **DB Connect: Language / ภาษา…** in the `…` menu of the sidebar. Menus, pages and messages change; your data and SQL stay as they are.
+- **Explain Query** (graph button beside Run): shows step by step how the server runs a statement and marks what usually makes it slow, such as reading a whole table. **Run and measure** also runs a query that only reads and shows the real rows and times. MySQL, MariaDB and PostgreSQL.
+- **Compare Structure With…** (right-click a database): shows which tables differ from another database, such as development and production, and opens a script with the changes. The script is never run by itself, and whatever would delete something is only a comment in it. MySQL, MariaDB and PostgreSQL.
+- **Export and Import Connections** (… menu of the sidebar): take connections to another computer or share them with your team. Passwords are never in the file.
+- **Table editor for PostgreSQL** (🔧): columns, types, keys, defaults, identity and comments in a form, as for MySQL. All changes are saved together or not at all.
+- **Indexes and foreign keys in the table editor**, also over several columns: add and delete them in the same form.
+
 ## [0.10.0] - 2026-12-20
 
 ### Added
